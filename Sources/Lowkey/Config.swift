@@ -156,6 +156,10 @@ struct Config: Codable, Equatable {
         if let path = ProcessInfo.processInfo.environment["LOWKEY_SUPPORT_DIRECTORY"], !path.isEmpty {
             return prepared(URL(fileURLWithPath: path, isDirectory: true), ownerOnly: true)
         }
+        if Bundle.main.bundleIdentifier == "app.lowkey.development" {
+            let root = Bundle.main.bundleURL.deletingLastPathComponent()
+            return prepared(root.appendingPathComponent("development-support", isDirectory: true), ownerOnly: true)
+        }
         #endif
         return installedSupportDirectory
     }
@@ -167,7 +171,6 @@ struct Config: Codable, Equatable {
         if !FileManager.default.fileExists(atPath: url.path),
            FileManager.default.fileExists(atPath: legacy.path) {
             try? FileManager.default.moveItem(at: legacy, to: url)
-            try? FileManager.default.removeItem(at: url.appendingPathComponent("signing", isDirectory: true))
         }
         return prepared(url, ownerOnly: true)
     }()
@@ -175,8 +178,6 @@ struct Config: Codable, Equatable {
     static var modelsDirectory: URL { prepared(supportDirectory.appendingPathComponent("models", isDirectory: true)) }
 
     static var logsDirectory: URL { prepared(supportDirectory.appendingPathComponent("logs", isDirectory: true)) }
-
-    static var tmpDirectory: URL { prepared(supportDirectory.appendingPathComponent("tmp", isDirectory: true)) }
 
     // These paths are asked for constantly: once per history row, per log
     // line, per recording. Each directory is created once per launch.
@@ -198,31 +199,32 @@ struct Config: Codable, Equatable {
         supportDirectory.appendingPathComponent("config.json")
     }
 
-    static func load() -> Config {
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(Config.self, from: data) {
-            var next = decoded
-            var changed = false
-            if next.threads < 4 {
-                next.threads = 4
-                changed = true
-            }
-            let server = resolvedWhisperServerPath(preferred: next.whisperServerPath)
-            if server != next.whisperServerPath {
-                next.whisperServerPath = server
-                changed = true
-            }
-            let model = resolvedModelPath(preferred: next.modelPath)
-            if model != next.modelPath {
-                next.modelPath = model
-                changed = true
-            }
-            if changed { next.save() }
-            return next
+    static func forLaunch(from url: URL = fileURL) -> (config: Config, recovering: Bool) {
+        do {
+            return (try load(from: url), false)
+        } catch {
+            // A damaged file may have contained a request to never copy text.
+            var safe = makeDefault()
+            safe.clipboardBehavior = .never
+            return (safe, true)
         }
-        let defaults = Config.makeDefault()
-        defaults.save()
-        return defaults
+    }
+
+    static func load(from url: URL = fileURL) throws -> Config {
+        do {
+            let data = try Data(contentsOf: url)
+            var next = try JSONDecoder().decode(Config.self, from: data)
+            // Resolve old paths in memory. Reading preferences must never depend
+            // on a successful migration write.
+            next.threads = max(4, next.threads)
+            next.whisperServerPath = resolvedWhisperServerPath(preferred: next.whisperServerPath)
+            next.modelPath = resolvedModelPath(preferred: next.modelPath)
+            return next
+        } catch CocoaError.fileReadNoSuchFile {
+            let defaults = Config.makeDefault()
+            try defaults.save(to: url)
+            return defaults
+        }
     }
 
     static func resolvedWhisperServerPath(preferred: String) -> String {
@@ -385,12 +387,21 @@ struct Config: Codable, Equatable {
         min(8, max(threads < 4 ? 4 : threads, 2))
     }
 
-    func save() {
+    func save(to url: URL = Self.fileURL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(self) {
-            try? data.write(to: Self.fileURL, options: .atomic)
+        let data = try encoder.encode(self)
+        // Preserve a damaged or newer config before the first deliberate change.
+        do {
+            let original = try Data(contentsOf: url)
+            if (try? JSONDecoder().decode(Self.self, from: original)) == nil {
+                let backup = url.deletingLastPathComponent().appendingPathComponent("config-recovery-\(UUID()).json")
+                try original.write(to: backup, options: .withoutOverwriting)
+            }
+        } catch CocoaError.fileReadNoSuchFile {
+            // First launch.
         }
+        try data.write(to: url, options: .atomic)
     }
 
     var baseURL: URL {

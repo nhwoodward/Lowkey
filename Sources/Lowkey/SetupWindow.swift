@@ -1,12 +1,12 @@
 import AppKit
 import AVFoundation
-import Combine
 import SwiftUI
 
 // First-run checklist: the two permissions dictation needs and the speech
 // model, with live status so nothing has to be relaunched.
 final class SetupWindowController: NSWindowController, NSWindowDelegate {
     var onDone: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     private let model: SetupModel
 
     init(hotkeyTitle: String, status: EngineStatus) {
@@ -21,6 +21,7 @@ final class SetupWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
         model.onDone = { [weak self] in self?.close() }
+        model.onOpenSettings = { [weak self] in self?.onOpenSettings?() }
         let host = NSHostingController(rootView: SetupView(model: model))
         host.sizingOptions = [.preferredContentSize]
         window.contentViewController = host
@@ -51,6 +52,7 @@ private final class SetupModel: ObservableObject {
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio)
     @Published var trusted = PasteService.isTrusted()
     var onDone: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
 
     init(hotkeyTitle: String, status: EngineStatus) {
         self.hotkeyTitle = hotkeyTitle
@@ -84,76 +86,80 @@ private final class SetupModel: ObservableObject {
 
 private struct SetupView: View {
     @ObservedObject var model: SetupModel
-    private let poll = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Form {
             Section {
-                SetupRow(symbol: "mic", title: "Microphone",
-                         detail: "Hears you while you dictate. Audio stays on this Mac.") {
+                SetupRow(symbol: "mic.fill", title: "Microphone",
+                         detail: "Records your voice while you dictate.") {
                     if model.microphone == .authorized {
                         Allowed()
                     } else {
                         Button("Allow…", action: model.allowMicrophone)
+                            .accessibilityLabel("Allow Microphone")
                     }
                 }
                 SetupRow(symbol: "accessibility", title: "Accessibility",
                          detail: model.trusted
-                             ? "Detects your shortcut and types into the app you are using."
-                             : "Detects your shortcut and types into the app you are using. Turn on Lowkey in the list that opens.") {
+                             ? "Enables the shortcut and automatic paste."
+                             : "Turn on Lowkey to use the shortcut and paste into other apps.") {
                     if model.trusted {
                         Allowed()
                     } else {
                         Button("Allow…", action: model.allowAccessibility)
+                            .accessibilityLabel("Allow Accessibility")
                     }
                 }
                 SetupRow(symbol: "waveform", title: "Speech model", detail: modelDetail) {
                     modelStatus
                 }
             } header: {
-                VStack(spacing: 0) {
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable()
-                        .frame(width: 72, height: 72)
-                        .accessibilityHidden(true)
-                    Text("Set Up Lowkey")
-                        .font(.title2.weight(.semibold))
+                VStack(spacing: 8) {
+                    WelcomeWaveform(showsAppIcon: true)
+                    Text(model.complete ? "You’re ready to dictate" : "Set Up Lowkey")
+                        .font(.title.weight(.bold))
                         .foregroundStyle(.primary)
-                        .padding(.top, 8)
-                    Text("Hold \(model.hotkeyTitle), speak, and let go. Your words appear wherever you are typing.")
+                        .contentTransition(.opacity)
+                    Text("Hold **\(model.hotkeyTitle)** to speak. Release to paste.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 6)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.bottom, 10)
+                .padding(.bottom, 14)
             } footer: {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(model.complete
-                         ? "All set. Hold \(model.hotkeyTitle) in any app to try it."
-                         : "You can finish later from the menu bar.")
+                HStack {
+                    Label("Your audio stays on this Mac.", systemImage: "lock.fill")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 12)
-                    Button("Done") { model.onDone?() }
+                    Button(model.complete ? "Done" : "Finish Later") { model.onDone?() }
+                        .controlSize(.large)
                         .keyboardShortcut(.defaultAction)
+                        .help(model.complete ? "Close Setup" : "Resume setup from the Lowkey menu bar icon")
                 }
-                .padding(.top, 10)
+                .padding(.top, 12)
             }
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
-        .frame(width: 460)
+        .frame(width: 500)
         .fixedSize(horizontal: false, vertical: true)
-        .onReceive(poll) { _ in model.refreshPermissions() }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.complete)
+        // AppDelegate already checks for outstanding permissions. Refresh
+        // immediately on returning from System Settings, without a second timer.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshPermissions()
+        }
     }
 
     private var modelDetail: String {
         switch model.status {
-        case .ready: return "Runs entirely on this Mac."
-        case .preparing: return "Loading into memory."
-        case .downloading: return "About 500 MB, downloaded once. Then it works offline."
+        case .ready: return "Transcribes speech offline."
+        case .preparing: return "Loading the speech model…"
+        case .downloading: return "Downloading about 500 MB for offline use…"
         case .failed(let message): return message
         }
     }
@@ -167,9 +173,8 @@ private struct SetupView: View {
                 .controlSize(.small)
                 .accessibilityLabel(model.status.summary)
         case .failed:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .accessibilityLabel("Speech model failed")
+            Button("Settings…") { model.onOpenSettings?() }
+                .accessibilityLabel("Open Dictation Settings")
         }
     }
 }
@@ -183,22 +188,28 @@ private struct SetupRow<Trailing: View>: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: symbol)
-                .font(.system(size: 17))
-                .foregroundStyle(.secondary)
-                .frame(width: 28)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 32, height: 32)
+                .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
+                    .font(.headline)
                 Text(detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
+                    .help(detail)
             }
+            .accessibilityElement(children: .combine)
             Spacer(minLength: 12)
             trailing
         }
-        .padding(.vertical, 2)
-        .accessibilityElement(children: .combine)
+        .frame(minHeight: 49)
+        .padding(.horizontal, 4)
+        .accessibilityElement(children: .contain)
     }
 }
 

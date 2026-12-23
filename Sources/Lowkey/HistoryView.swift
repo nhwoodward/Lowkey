@@ -16,6 +16,11 @@ struct ReplacementRequest: Equatable {
     let inDetail: Bool
 }
 
+struct HistoryIssue {
+    let title: String
+    let message: String
+}
+
 enum HistoryFormat {
     static func dayTitle(for day: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
         if calendar.isDate(day, inSameDayAs: now) { return "Today" }
@@ -64,10 +69,12 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var copiedID: UUID?
     @Published var detail: HistoryItem?
     @Published var replacement: ReplacementRequest?
-    @Published var playbackError: String?
+    @Published var issue: HistoryIssue?
     @Published var hotkeyTitle: String
+    @Published var busy = false
     @Published private(set) var focusRequest = 0
 
+    var onImport: (() -> Void)?
     var onPaste: ((HistoryItem) -> Void)?
     var pasteTargetName: (() -> String?)?
 
@@ -87,6 +94,11 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     var selectedItem: HistoryItem? { item(selection) }
 
+    var playbackFraction: Double {
+        guard let player, player.duration > 0 else { return 0 }
+        return min(max(player.currentTime / player.duration, 0), 1)
+    }
+
     var pasteTitle: String {
         if let name = pasteTargetName?(), !name.isEmpty { return "Paste into \(name)" }
         return "Paste"
@@ -100,9 +112,12 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func reload() {
         items = source()
         playable = Set(items.compactMap { item in
-            item.audioURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? item.id : nil }
+            guard item.audioFileName != nil, let url = item.audioURL,
+                  FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return item.id
         })
-        if let playingID, !items.contains(where: { $0.id == playingID }) { stopPlayback() }
+        if let playingID, !playable.contains(playingID) { stopPlayback() }
+        if let detail, !items.contains(where: { $0.id == detail.id }) { self.detail = nil }
         regroup()
     }
 
@@ -120,7 +135,9 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
             )
         }
         visible = sections.flatMap(\.items)
-        if let selection, !visible.contains(where: { $0.id == selection }) { self.selection = nil }
+        if selection != nil, selectedItem == nil { selection = nil }
+        if hoveredID != nil, item(hoveredID) == nil { hoveredID = nil }
+        if let replacement, item(replacement.itemID) == nil { self.replacement = nil }
     }
 
     func hover(_ id: UUID, _ inside: Bool) {
@@ -133,7 +150,10 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     func copy(_ item: HistoryItem) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(item.text, forType: .string)
+        guard NSPasteboard.general.setString(item.text, forType: .string) else {
+            issue = HistoryIssue(title: "Couldn’t Copy Text", message: "The clipboard is unavailable. Try again.")
+            return
+        }
         flashCopied(item.id)
     }
 
@@ -147,7 +167,10 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
-    func paste(_ item: HistoryItem) { onPaste?(item) }
+    func paste(_ item: HistoryItem) {
+        guard !busy else { return }
+        onPaste?(item)
+    }
 
     func openDetail(_ id: UUID?) {
         guard let item = item(id) else { return }
@@ -156,16 +179,23 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     func delete(_ item: HistoryItem) {
+        let store = HistoryStore.shared
+        guard store.delete(id: item.id) else {
+            issue = HistoryIssue(title: "Couldn’t Delete Dictation",
+                                 message: store.lastError ?? "Please try again.")
+            return
+        }
+        if let error = store.lastError {
+            issue = HistoryIssue(title: "Couldn’t Delete Recording", message: error)
+        }
         // Keep keyboard deletion flowing by selecting the neighbor, as Mail does.
         if selection == item.id, let index = visible.firstIndex(where: { $0.id == item.id }) {
             let next = index + 1 < visible.count ? visible[index + 1] : (index > 0 ? visible[index - 1] : nil)
             selection = next?.id
         }
         if playingID == item.id { stopPlayback() }
-        if hoveredID == item.id { hoveredID = nil }
         items.removeAll { $0.id == item.id }
         regroup()
-        HistoryStore.shared.delete(id: item.id)
     }
 
     func togglePlayback(_ item: HistoryItem) {
@@ -178,12 +208,20 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
         do {
             let next = try AVAudioPlayer(contentsOf: url)
             next.delegate = self
-            guard next.play() else { return }
+            guard next.play() else {
+                playbackFailed()
+                return
+            }
             player = next
             playingID = item.id
         } catch {
-            playbackError = error.localizedDescription
+            playbackFailed(error.localizedDescription)
         }
+    }
+
+    private func playbackFailed(_ message: String? = nil) {
+        issue = HistoryIssue(title: "Couldn’t Play Recording",
+                             message: message ?? "Check your audio output and try again.")
     }
 
     func stopPlayback() {
@@ -193,18 +231,19 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        finished(ObjectIdentifier(player))
+        finished(ObjectIdentifier(player), successfully: flag)
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        finished(ObjectIdentifier(player))
+        finished(ObjectIdentifier(player), successfully: false, message: error?.localizedDescription)
     }
 
-    private nonisolated func finished(_ id: ObjectIdentifier) {
+    private nonisolated func finished(_ id: ObjectIdentifier, successfully: Bool, message: String? = nil) {
         DispatchQueue.main.async { [weak self] in
             guard let self, let player = self.player, ObjectIdentifier(player) == id else { return }
             self.player = nil
             self.playingID = nil
+            if !successfully { self.playbackFailed(message) }
         }
     }
 
@@ -228,6 +267,7 @@ final class HistoryModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     func windowClosed() {
         stopPlayback()
         hoveredID = nil
+        detail = nil
         replacement = nil
     }
 
@@ -258,7 +298,7 @@ struct HistoryView: View {
     var body: some View {
         List(selection: $model.selection) {
             ForEach(model.sections) { section in
-                Section(section.title) {
+                Section {
                     ForEach(section.items) { item in
                         HistoryRow(
                             item: item,
@@ -271,6 +311,12 @@ struct HistoryView: View {
                             isReplacing: model.replacement.map { $0.itemID == item.id && !$0.inDetail } ?? false
                         )
                     }
+                } header: {
+                    Text(section.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, 6)
                 }
             }
         }
@@ -294,26 +340,41 @@ struct HistoryView: View {
             model.togglePlayback(item)
             return .handled
         }
+        .onKeyPress(.return) {
+            guard let id = model.selection else { return .ignored }
+            model.openDetail(id)
+            return .handled
+        }
         .overlay { emptyState }
         .onAppear { listFocused = true }
         .onChange(of: model.focusRequest) { listFocused = true }
         .sheet(item: $model.detail) { item in
             HistoryDetail(item: item, model: model)
         }
-        .alert("Can't Play Recording", isPresented: playbackErrorShown, presenting: model.playbackError) { _ in
-            Button("OK") {}
-        } message: { message in
-            Text(message)
-        }
+        .historyAlert(model, inDetail: false)
     }
 
     @ViewBuilder private var emptyState: some View {
         if model.items.isEmpty {
-            ContentUnavailableView {
-                Label("No Dictations Yet", systemImage: "waveform")
-            } description: {
-                Text("Hold \(model.hotkeyTitle) and speak. Your dictations appear here.")
+            VStack(spacing: 0) {
+                WelcomeWaveform()
+                Text("Your dictations will appear here")
+                    .font(.title2.weight(.semibold))
+                    .padding(.top, 20)
+                Text("Hold **\(model.hotkeyTitle)** to speak, or double-tap for hands-free dictation.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 7)
+                Button { model.onImport?() } label: {
+                    Label("Import Audio…", systemImage: "square.and.arrow.down")
+                }
+                .disabled(model.busy)
+                .controlSize(.large)
+                .padding(.top, 20)
             }
+            .padding(24)
         } else if model.sections.isEmpty {
             ContentUnavailableView.search(text: model.searchText)
         }
@@ -321,19 +382,34 @@ struct HistoryView: View {
 
     @ViewBuilder private func menu(for ids: Set<UUID>) -> some View {
         if ids.count == 1, let item = model.item(ids.first) {
+            Button("Show Transcript") { model.openDetail(item.id) }
+            Divider()
             Button("Copy") { model.copy(item) }
             Button(model.pasteTitle) { model.paste(item) }
+                .disabled(model.busy)
             Button(model.playingID == item.id ? "Stop" : "Play") { model.togglePlayback(item) }
                 .disabled(!model.playable.contains(item.id))
             Divider()
             Button("Add Replacement…") { model.beginReplacement(for: item, heard: "", inDetail: false) }
             Divider()
-            Button("Delete") { model.delete(item) }
+            Button("Delete", role: .destructive) { model.delete(item) }
         }
     }
+}
 
-    private var playbackErrorShown: Binding<Bool> {
-        Binding(get: { model.playbackError != nil }, set: { if !$0 { model.playbackError = nil } })
+private extension View {
+    // Show playback and clipboard errors on the currently active sheet.
+    @MainActor
+    func historyAlert(_ model: HistoryModel, inDetail: Bool) -> some View {
+        let presented = Binding(
+            get: { model.issue != nil && (model.detail != nil) == inDetail },
+            set: { if !$0 { model.issue = nil } }
+        )
+        return alert(model.issue?.title ?? "", isPresented: presented, presenting: model.issue) { _ in
+            Button("OK") {}
+        } message: { issue in
+            Text(issue.message)
+        }
     }
 }
 
@@ -347,45 +423,49 @@ private struct HistoryRow: View {
     let canPlay: Bool
     let isReplacing: Bool
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 14) {
+            PlaybackButton(model: model, item: item, canPlay: canPlay, isPlaying: isPlaying, isSelected: isSelected)
+            VStack(alignment: .leading, spacing: 5) {
                 Text(item.text)
-                    .font(.body)
-                    .foregroundStyle(.primary)
+                    .font(.system(size: 14))
+                    .lineSpacing(2)
                     .lineLimit(3)
                     .truncationMode(.tail)
                 Text(HistoryFormat.caption(for: item))
-                    .font(.subheadline)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .combine)
             .accessibilityActions {
+                Button("Show Transcript") { model.openDetail(item.id) }
                 Button("Copy") { model.copy(item) }
                 if canPlay { Button(isPlaying ? "Stop" : "Play") { model.togglePlayback(item) } }
                 Button("Delete") { model.delete(item) }
             }
 
-            // Space stays reserved so the transcript never reflows on hover.
-            HStack(spacing: 0) {
-                RowIconButton(
-                    symbol: isCopied ? "checkmark" : "doc.on.doc",
-                    label: "Copy",
-                    help: "Copy",
-                    visible: isHovered || isSelected || isCopied
-                ) { model.copy(item) }
-                RowIconButton(
-                    symbol: isPlaying ? "stop.fill" : "play.fill",
-                    label: isPlaying ? "Stop" : "Play",
-                    help: canPlay ? (isPlaying ? "Stop" : "Play") : "No recording",
-                    visible: isHovered || isSelected || isPlaying
-                ) { model.togglePlayback(item) }
-                .disabled(!canPlay)
+            // Reserve the width so a pointer entering a row never rewraps text.
+            let visible = isHovered || isSelected || isCopied
+            Button { model.copy(item) } label: {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.borderless)
+            .foregroundStyle(isCopied ? Color.primary : Color.secondary)
+            .help("Copy")
+            .accessibilityLabel(isCopied ? "Copied" : "Copy")
+            .opacity(visible ? 1 : 0)
+            .allowsHitTesting(visible)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: visible)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
         .contentShape(Rectangle())
         .onHover { model.hover(item.id, $0) }
         .popover(isPresented: replacing, arrowEdge: .bottom) {
@@ -398,27 +478,43 @@ private struct HistoryRow: View {
     }
 }
 
-private struct RowIconButton: View {
-    let symbol: String
-    let label: String
-    let help: String
-    let visible: Bool
-    let action: () -> Void
-    @Environment(\.isEnabled) private var isEnabled
+private struct PlaybackButton: View {
+    let model: HistoryModel
+    let item: HistoryItem
+    let canPlay: Bool
+    let isPlaying: Bool
+    var isSelected = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var label: String { canPlay ? (isPlaying ? "Stop" : "Play") : "No recording" }
 
     var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .contentTransition(.symbolEffect(.replace))
-                .frame(width: 26, height: 24)
-                .contentShape(Rectangle())
+        Button { model.togglePlayback(item) } label: {
+            ZStack {
+                Circle().fill(.foreground.opacity(0.12))
+                if isPlaying && !reduceMotion {
+                    // Only the active control redraws. Playback position stays
+                    // tied to the audio even when the window is obscured.
+                    TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+                        Circle()
+                            .trim(from: 0, to: model.playbackFraction)
+                            .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                }
+                Image(systemName: canPlay ? (isPlaying ? "stop.fill" : "play.fill") : "text.alignleft")
+                    .font(.system(size: 12, weight: .semibold))
+                    .offset(x: canPlay && !isPlaying ? 1 : 0)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            }
+            .frame(width: 32, height: 32)
+            .foregroundStyle(canPlay ? (isSelected ? Color.primary : Color.accentColor) : Color.secondary)
+            .contentShape(Circle())
         }
-        .buttonStyle(.borderless)
-        .foregroundStyle(isEnabled ? .secondary : .quaternary)
-        .help(help)
+        .buttonStyle(.plain)
+        .disabled(!canPlay)
+        .help(label)
         .accessibilityLabel(label)
-        .opacity(visible ? 1 : 0)
-        .allowsHitTesting(visible)
     }
 }
 
@@ -429,16 +525,23 @@ private struct HistoryDetail: View {
     @State private var transcript = TranscriptHandle()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                PlaybackButton(model: model, item: item, canPlay: model.playable.contains(item.id),
+                               isPlaying: model.playingID == item.id)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Transcript")
+                        .font(.title3.weight(.semibold))
+                    Text(HistoryFormat.caption(for: item, includingDate: true))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
             TranscriptView(text: item.text, handle: transcript) { dismiss() }
-                .frame(minWidth: 460, idealWidth: 540, maxWidth: .infinity,
-                       minHeight: 220, idealHeight: 280, maxHeight: .infinity)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.separator))
-            Text(HistoryFormat.caption(for: item, includingDate: true))
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
+                .frame(minWidth: 460, idealWidth: 540, maxWidth: .infinity)
+                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
             HStack {
                 Button("Add Replacement…") {
                     model.beginReplacement(for: item, heard: transcript.selectedText, inDetail: true)
@@ -449,13 +552,17 @@ private struct HistoryDetail: View {
                     }
                 }
                 Spacer()
-                Button("Copy") { model.copy(item) }
+                Button { model.copy(item) } label: {
+                    Text(model.copiedID == item.id ? "Copied" : "Copy")
+                        .frame(minWidth: 48)
+                }
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(22)
         .onExitCommand { dismiss() }
+        .historyAlert(model, inDetail: true)
     }
 
     private var replacing: Binding<Bool> {
@@ -513,6 +620,19 @@ private struct TranscriptView: NSViewRepresentable {
     let handle: TranscriptHandle
     let onCancel: () -> Void
 
+    // Keep short phrases compact while letting longer takes scroll.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        guard let view = nsView.documentView as? NSTextView, let font = view.font else { return nil }
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? 540
+        let inset = view.textContainerInset
+        let gutter = inset.width + (view.textContainer?.lineFragmentPadding ?? 0)
+        let measured = (text as NSString).boundingRect(
+            with: CGSize(width: max(1, width - 2 * gutter), height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]
+        )
+        return CGSize(width: width, height: min(300, max(96, ceil(measured.height) + 2 * inset.height)))
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.drawsBackground = false
@@ -528,13 +648,13 @@ private struct TranscriptView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainer?.containerSize = NSSize(width: size.width, height: .greatestFiniteMagnitude)
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainerInset = NSSize(width: 6, height: 10)
+        textView.textContainerInset = NSSize(width: 10, height: 14)
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = false
         textView.drawsBackground = false
         textView.string = text
-        textView.font = .systemFont(ofSize: NSFont.systemFontSize)
+        textView.font = .systemFont(ofSize: 15)
         textView.textColor = .labelColor
         textView.onCancel = onCancel
         scroll.documentView = textView

@@ -7,8 +7,7 @@ set -euo pipefail
 
 REPO="${LOWKEY_REPO:-nhwoodward/Lowkey}"
 SUPPORT="${HOME}/Library/Application Support/Lowkey"
-# Whisper is the fallback engine; Parakeet (the primary engine, on the
-# Neural Engine) downloads its own weights on first launch.
+# Install Whisper locally. Lowkey manages the Parakeet download on Apple silicon.
 MODEL="${SUPPORT}/models/ggml-small.en-q5_1.bin"
 MODEL_URL="${LOWKEY_MODEL_URL:-https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin}"
 APP_URL="${LOWKEY_APP_URL:-https://github.com/${REPO}/releases/latest/download/Lowkey-$(uname -m).zip}"
@@ -36,23 +35,57 @@ if ! xcode-select -p >/dev/null 2>&1; then
     die "Install the Xcode Command Line Tools when macOS asks, then run this again."
 fi
 
-if ! command -v whisper-server >/dev/null 2>&1; then
-    info "Installing whisper-cpp (local fallback engine)"
-    brew install whisper-cpp
+# Stage on the destination volume so installation and rollback are renames.
+INSTALL="$HOME/Applications/Lowkey.app"
+mkdir -p "$HOME/Applications"
+if [[ -L "$INSTALL" || ( -e "$INSTALL" && ! -x "$INSTALL/Contents/MacOS/Lowkey" ) ]]; then
+    die "An unexpected file or folder already exists at $INSTALL. Move it before installing."
 fi
-
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/lowkey-install.XXXXXX")"
-trap 'rm -rf "${TMP}"' EXIT
+TMP="$(mktemp -d "$HOME/Applications/.lowkey-install.XXXXXX")"
 ZIP="${TMP}/Lowkey-${ARCH}.zip"
+APP="$TMP/unpacked/Lowkey.app"
+PREVIOUS="$TMP/previous.app"
+complete=0
+cleanup() {
+    if (( ! complete )) && [[ -d "$PREVIOUS" ]]; then
+        if [[ -e "$INSTALL" ]] && ! mv "$INSTALL" "$TMP/failed.app"; then
+            print -ru2 -- "The previous app is preserved at $PREVIOUS."
+            return
+        fi
+        if ! mv "$PREVIOUS" "$INSTALL"; then
+            print -ru2 -- "Restore the previous app from $PREVIOUS."
+            return
+        fi
+        info "Restored the previous Lowkey.app."
+    fi
+    rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 info "Downloading the latest Lowkey release"
 if ! curl -fL --progress-bar -o "$ZIP" "$APP_URL"; then
-    die "Could not download ${APP_URL}. Publish a GitHub release first, or set LOWKEY_APP_URL to a release asset."
+    die "Could not download the Lowkey release. Check your connection and try again."
 fi
 
-ditto -x -k "$ZIP" "$TMP"
-APP="${TMP}/Lowkey.app"
-[[ -d "$APP" ]] || die "The release archive did not contain Lowkey.app."
+# Custom archives need not have a sidecar. Always verify the extracted code.
+if [[ -z "${LOWKEY_APP_URL:-}" ]]; then
+    info "Checking the release checksum"
+    curl -fsSL -o "$ZIP.sha256" "$APP_URL.sha256" || die "Could not download the release checksum."
+    # Compare against the archive we downloaded, never a path from the sidecar.
+    expected="$(awk 'NR == 1 { print $1 }' "$ZIP.sha256")"
+    actual="$(shasum -a 256 < "$ZIP" | awk '{ print $1 }')"
+    [[ -n "$expected" && "${expected:l}" == "$actual" ]] || die "Release checksum mismatch. Download again."
+fi
+
+ditto -x -k "$ZIP" "$TMP/unpacked"
+[[ ! -L "$APP" && -x "$APP/Contents/MacOS/Lowkey" ]] || die "The archive did not contain a usable Lowkey.app."
+codesign --verify --deep --strict -R='identifier "app.lowkey.local"' "$APP" || die "Lowkey signature verification failed."
+
+if ! command -v whisper-server >/dev/null 2>&1; then
+    info "Installing whisper-cpp for local dictation"
+    brew install whisper-cpp
+fi
 
 mkdir -p "${SUPPORT}/models"
 chmod 700 "${SUPPORT}" 2>/dev/null || true
@@ -66,7 +99,7 @@ if [[ -f "${MODEL}" ]]; then
 fi
 
 if (( need_model )); then
-    info "Downloading ggml-small.en-q5_1.bin (~181 MB) for the fallback engine. This happens once."
+    info "Downloading the English Whisper model (~181 MB)"
     model_tmp="$(mktemp "${TMP}/lowkey-model.XXXXXX")"
     curl -fL --progress-bar -o "$model_tmp" "$MODEL_URL"
     bytes="$(stat -f %z "$model_tmp" 2>/dev/null || echo 0)"
@@ -77,14 +110,29 @@ if (( need_model )); then
 fi
 
 info "Installing Lowkey.app"
-pkill -x Lowkey 2>/dev/null || true
-mkdir -p "${HOME}/Applications"
-rm -rf "${HOME}/Applications/Lowkey.app"
-cp -R "$APP" "${HOME}/Applications/Lowkey.app"
-open "${HOME}/Applications/Lowkey.app"
+if [[ -d "$INSTALL" ]]; then
+    for pid in $(pgrep -x -u "$UID" Lowkey || true); do
+        [[ "$(ps -p "$pid" -o comm= 2>/dev/null || true)" == "$INSTALL/Contents/MacOS/Lowkey" ]] || continue
+        kill -TERM "$pid" 2>/dev/null || true
+        for attempt in {1..50}; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 "$pid" 2>/dev/null; then
+            die "Quit Lowkey and try again."
+        fi
+    done
+    mv "$INSTALL" "$PREVIOUS" || die "Could not move the current app aside."
+fi
+mv "$APP" "$INSTALL" || die "Could not move the new app into place."
+open "$INSTALL" || die "macOS could not open Lowkey.app."
+complete=1
 
 print -r -- ""
 print -r -- "Lowkey is installed."
-print -r -- "First launch downloads the Parakeet model (~500 MB, once); Whisper covers dictation until it lands."
-print -r -- "Hold Right Command, speak, release."
+print -r -- "Choose a speech engine in Settings > Dictation."
+if [[ "$ARCH" == arm64 ]]; then
+    print -r -- "Parakeet downloads its model (~500 MB) the first time you use it."
+fi
 print -r -- "Grant Microphone and Accessibility when macOS asks."
+print -r -- "When the engine is ready, hold Right Command, speak, then release."

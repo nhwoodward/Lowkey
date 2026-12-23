@@ -81,3 +81,35 @@ private final class StubRunningApplication: NSRunningApplication, @unchecked Sen
         return true
     }
 }
+
+extension PasteTargetTests {
+    func testWezTermDoesNotGuessBetweenEquallyActivePanes() {
+        let first: [String: Any] = ["focused_pane_id": 1, "idle_time": ["secs": 0, "nanos": 10]]
+        let second: [String: Any] = ["focused_pane_id": 2, "idle_time": ["secs": 0, "nanos": 10]]
+        let inactive: [String: Any] = ["focused_pane_id": 3, "idle_time": 1.0]
+        XCTAssertNil(PasteService.focusedPaneID(in: [first, second, inactive]))
+        XCTAssertEqual(PasteService.focusedPaneID(in: [inactive, first]), "1")
+        XCTAssertNil(PasteService.focusedPaneID(in: [["focused_pane_id": NSNull()]]))
+    }
+
+    func testWezTermNeverRetargetsAnotherPaneOrSocketDuringRecognition() {
+        let app = StubRunningApplication(pid: 111)
+        var target = PasteTarget(application: app, requiresCapturedPane: true)
+        let socket = "/tmp/gui-sock-111"
+        XCTAssertFalse(target.permitsWeztermDelivery(to: "8", socket: socket))
+        target.weztermPaneID = "8"
+        target.weztermSocket = socket
+        XCTAssertTrue(target.permitsWeztermDelivery(to: "8", socket: socket))
+        XCTAssertFalse(target.permitsWeztermDelivery(to: "8", socket: "/tmp/gui-sock-222"))
+        XCTAssertFalse(target.permitsWeztermDelivery(to: "9", socket: socket))
+        XCTAssertFalse(target.permitsWeztermDelivery(to: "8", socket: nil))
+    }
+
+    func testWezTermHistoryPasteNeedsAResolvedPaneAndSocket() {
+        let target = PasteTarget(application: StubRunningApplication(pid: 111))
+        let socket = "/tmp/gui-sock-111"
+        XCTAssertTrue(target.permitsWeztermDelivery(to: "0", socket: socket))
+        XCTAssertFalse(target.permitsWeztermDelivery(to: "0", socket: nil))
+        XCTAssertFalse(target.permitsWeztermDelivery(to: "<null>", socket: socket))
+    }
+}

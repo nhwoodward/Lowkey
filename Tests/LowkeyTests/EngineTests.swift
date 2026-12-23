@@ -12,15 +12,24 @@ final class EngineTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lowkey-engine-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        let prior = ProcessInfo.processInfo.environment["LOWKEY_SUPPORT_DIRECTORY"]
         setenv("LOWKEY_SUPPORT_DIRECTORY", root.path, 1)
-        defer { unsetenv("LOWKEY_SUPPORT_DIRECTORY") }
+        defer {
+            if let prior { setenv("LOWKEY_SUPPORT_DIRECTORY", prior, 1) }
+            else { unsetenv("LOWKEY_SUPPORT_DIRECTORY") }
+        }
         let server = root.appendingPathComponent("server")
         let source = """
         #!/usr/bin/python3
-        import http.server, socketserver, sys
+        import http.server, socketserver, sys, os, pathlib
         port = int(sys.argv[sys.argv.index('--port') + 1])
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(307)
+                    self.send_header("Location", "/")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.end_headers()
             def log_message(self, *args): print(args, flush=True)
@@ -28,6 +37,7 @@ final class EngineTests: XCTestCase {
             allow_reuse_address = True
         server = Server(('127.0.0.1', port), Handler)
         print('mock engine listening', server.server_address, flush=True)
+        pathlib.Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))
         server.serve_forever()
         """
         try source.write(to: server, atomically: true, encoding: .utf8)
@@ -46,6 +56,13 @@ final class EngineTests: XCTestCase {
         }
         XCTAssertTrue(engine.ensureReady(config: config, timeout: 8), diagnostics())
         XCTAssertTrue(engine.isReady)
+        let (_, response) = try await Transcriber.localSession.data(from: config.baseURL.appendingPathComponent("redirect"))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 307, "Loopback requests must not follow redirects")
+        let other = Engine()
+        XCTAssertFalse(other.ensureReady(config: config, timeout: 1))
+        XCTAssertEqual(other.lastError, EngineError.portUnavailable(config.bindPort).localizedDescription)
+        other.stop()
+        XCTAssertTrue(engine.isRunning)
         await withCheckedContinuation { continuation in
             engine.stop { continuation.resume() }
         }
@@ -57,6 +74,16 @@ final class EngineTests: XCTestCase {
         }
         XCTAssertTrue(restarted, diagnostics())
         XCTAssertTrue(engine.isRunning)
+        let exited = XCTestExpectation(description: "Selected Whisper server exits unexpectedly")
+        engine.onUnexpectedExit = { exited.fulfill() }
+        let pid = try XCTUnwrap(Int32(String(contentsOf: root.appendingPathComponent("server.pid"), encoding: .utf8)))
+        XCTAssertEqual(kill(pid, SIGTERM), 0)
+        let result = await XCTWaiter.fulfillment(of: [exited], timeout: 3)
+        XCTAssertEqual(result, .completed)
+        XCTAssertFalse(engine.isReady)
+        XCTAssertNotNil(engine.lastError)
+        XCTAssertTrue(engine.ensureReady(config: config, timeout: 8), diagnostics())
+        XCTAssertNil(engine.lastError)
         engine.stop()
         XCTAssertFalse(engine.isRunning)
     }

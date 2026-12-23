@@ -184,20 +184,10 @@ final class ParakeetEngine: @unchecked Sendable {
         }
     }
 
-    // Blocking bridges used only on the app's serial transcription queue.
-    func transcribe(fileURL: URL) throws -> String {
-        try transcribe { manager, state in try await manager.transcribe(fileURL, decoderState: &state).text }
-    }
-
-    // Samples straight from the recorder: 16 kHz mono 16-bit PCM.
+    // Live and imported samples are 16 kHz mono 16-bit PCM. Only call
+    // this blocking bridge on the serial transcription queue.
     func transcribe(pcm: Data) throws -> String {
         let samples = Self.floats(fromPCM16: pcm)
-        return try transcribe { manager, state in try await manager.transcribe(samples, decoderState: &state).text }
-    }
-
-    private func transcribe(
-        _ recognize: @escaping @Sendable (AsrManager, inout TdtDecoderState) async throws -> String
-    ) throws -> String {
         let box = ResultBox()
         let sem = DispatchSemaphore(value: 0)
         let task = try stateQueue.sync {
@@ -205,7 +195,8 @@ final class ParakeetEngine: @unchecked Sendable {
                 do {
                     try Task.checkCancellation()
                     var state = TdtDecoderState.make()
-                    box.set(.success(try await recognize(manager, &state)))
+                    let result = try await manager.transcribe(samples, decoderState: &state)
+                    box.set(.success(result.text))
                 } catch {
                     box.set(.failure(error))
                 }

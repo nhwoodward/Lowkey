@@ -6,40 +6,48 @@ struct VocabularySettings: View {
     @ObservedObject private var vocabulary = VocabularyStore.shared
     @ObservedObject private var snippets = SnippetStore.shared
 
-    var body: some View {
-        Form {
-            Section {
-                PhraseTable(
-                    columns: ("Heard", "Write as"),
-                    rows: vocabulary.entries.map { PhraseRow(id: $0.id, left: $0.heard, right: $0.writeAs) },
-                    empty: "No replacements",
-                    noun: "replacement",
-                    requiresRight: false,
-                    add: { vocabulary.add(heard: $0, writeAs: $1) },
-                    remove: vocabulary.removeEntry(id:)
-                )
-            } header: {
-                Text("Replacements")
-            } footer: {
-                Text("Lowkey writes the replacement whenever it hears the phrase. Leave Write as empty to teach Whisper a spelling.")
-            }
+    @State private var snippetsSelected = false
 
-            Section {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Picker("Vocabulary type", selection: $snippetsSelected) {
+                Text("Replacements").tag(false)
+                Text("Snippets").tag(true)
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            if snippetsSelected {
                 PhraseTable(
                     columns: ("Say", "Insert"),
                     rows: snippets.items.map { PhraseRow(id: $0.id, left: $0.trigger, right: $0.expansion) },
-                    empty: "No snippets",
+                    empty: "No snippets yet",
+                    example: "Try “my sign off” and a closing line for emails.",
+                    symbol: "text.quote",
                     noun: "snippet",
                     requiresRight: true,
                     add: { snippets.add(trigger: $0, expansion: $1) },
                     remove: snippets.remove(id:)
                 )
-            } header: {
-                Text("Snippets")
-            } footer: {
-                Text("Say a snippet on its own or at the start of a dictation, and Lowkey inserts its text.")
+            } else {
+                PhraseTable(
+                    columns: ("Heard", "Write as"),
+                    rows: vocabulary.entries.map { PhraseRow(id: $0.id, left: $0.heard, right: $0.writeAs) },
+                    empty: "No replacements yet",
+                    example: "Try “low key” and “Lowkey” to correct a name.",
+                    symbol: "character.book.closed",
+                    noun: "replacement",
+                    requiresRight: false,
+                    add: { vocabulary.add(heard: $0, writeAs: $1) },
+                    remove: vocabulary.removeEntry(id:)
+                )
             }
+            Text(snippetsSelected
+                ? "Say a snippet by itself or at the beginning of a dictation to insert its text."
+                : "Leave Write as blank to teach Whisper a preferred spelling.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
+        .padding(24)
     }
 }
 
@@ -55,6 +63,8 @@ private struct PhraseTable: View {
     let columns: (String, String)
     let rows: [PhraseRow]
     let empty: String
+    let example: String
+    let symbol: String
     let noun: String
     let requiresRight: Bool
     let add: (String, String) -> Void
@@ -75,12 +85,17 @@ private struct PhraseTable: View {
             TableColumn(columns.0) { cell($0.left) }
             TableColumn(columns.1) { cell($0.right) }
         }
-        .tableStyle(.bordered(alternatesRowBackgrounds: true))
+        .tableStyle(.bordered(alternatesRowBackgrounds: !rows.isEmpty))
         .scrollDisabled(false)
-        .frame(height: 148)
+        .frame(maxHeight: .infinity)
         .overlay {
             if rows.isEmpty {
-                Text(empty).foregroundStyle(.secondary)
+                VStack(spacing: 7) {
+                    Image(systemName: symbol).font(.title).foregroundStyle(Color.accentColor)
+                    Text(empty).font(.headline)
+                    Text(example).font(.callout).foregroundStyle(.secondary)
+                }
+                .allowsHitTesting(false)
             }
         }
         .contextMenu(forSelectionType: UUID.self) { ids in
@@ -101,6 +116,7 @@ private struct PhraseTable: View {
                 .focused($leftFocused)
             TextField(columns.1, text: $right, prompt: Text(columns.1))
             Button("Add", action: submit)
+                .buttonStyle(.borderedProminent)
                 .disabled(!canAdd)
         }
         .textFieldStyle(.roundedBorder)

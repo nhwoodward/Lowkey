@@ -3,7 +3,17 @@ import AVFoundation
 import ServiceManagement
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var config = Config.load()
+    private var config: Config
+    private var preferencesError: String?
+
+    override init() {
+        let launch = Config.forLaunch()
+        config = launch.config
+        if launch.recovering {
+            preferencesError = "Settings couldn’t be read. Automatic copying is off."
+        }
+        super.init()
+    }
     private let engine = Engine()
     private let recorder = Recorder()
     private let hotkey = HotkeyMonitor()
@@ -34,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastExternalTarget: PasteTarget?
     private var activationObserver: NSObjectProtocol?
     private var permissionTimer: Timer?
+    private var terminationSignal: DispatchSourceSignal?
     private var wasTrusted = PasteService.isTrusted()
 
     // How the current recording ends.
@@ -53,6 +64,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private static let setupDismissedKey = "setupDismissed"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Installers and development restarts use SIGTERM. Give them the same
+        // cleanup as Quit, including stopping the Whisper subprocess.
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.activate()
+        terminationSignal = source
         captureExternalTarget()
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
@@ -61,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.lastExternalTarget = target
         }
         applyDockVisibility()
-        applyLoginItem()
+        if preferencesError == nil { applyLoginItem() }
         buildApplicationMenu()
         buildStatusItem()
         #if DEBUG
@@ -78,6 +96,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotkey.onHoldEnd = { [weak self] in self?.hotkeyReleased() }
         hotkey.start()
         ParakeetEngine.shared.onStatusChange = { [weak self] in self?.refreshMenu() }
+        engine.onUnexpectedExit = { [weak self] in
+            guard let self, self.config.engine == .whisper else { return }
+            self.refreshMenu()
+        }
         startSelectedEngine()
         if !permissionsGranted && !UserDefaults.standard.bool(forKey: Self.setupDismissedKey) {
             openSetup()
@@ -86,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        terminationSignal?.cancel()
         stopRecordingClock()
         hotkey.stop()
         recorder.releaseMic()
@@ -126,6 +149,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let finished: (Bool) -> Void = { [weak self] ok in
             guard let self, self.engineGeneration == ticket else { return }
             self.engineSwitching = false
+            #if DEBUG
+            // Exercise the same import, recognition and History path as the file picker.
+            if ok, let url = self.reviewImport {
+                self.reviewImport = nil
+                self.transcribeFile(url)
+            }
+            #endif
             if !ok && !self.recording && !self.busy, case .failed(let message) = self.engineStatus {
                 self.flowBar.setMode(.failed(message)) { [weak self] in self?.showSettings(page: "Dictation") }
             }
@@ -332,14 +362,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         MediaPause.pauseIfNeeded(enabled: config.autoPauseAudio)
         resolveWeztermPane()
         // Heat the transcription path while the user is still speaking.
-        Transcriber.warmUp(config: config)
+        Transcriber.warmUp(config: recordingConfig ?? config)
     }
 
     private func resolveWeztermPane() {
-        guard pasteTarget?.isWezTerm == true else { return }
+        guard let target = pasteTarget, target.isWezTerm else { return }
+        pasteTarget?.requiresCapturedPane = true
         let started = recordStartedAt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let info = PasteService.focusedWeztermPaneInfo()
+            let info = PasteService.focusedWeztermPaneInfo(pid: target.pid)
             DispatchQueue.main.async {
                 guard let self, self.recording, self.recordStartedAt == started, self.pasteTarget?.isWezTerm == true else { return }
                 self.pasteTarget?.weztermPaneID = info?.id
@@ -388,22 +419,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             do {
-                let outcome = try self.transcribeWithRecovery(.pcm(take.pcm), config: snapshot)
+                let outcome = try self.transcribeWithRecovery(pcm: take.pcm, config: snapshot)
                 AppLog.line(String(format: "dictation timing release->text=%.0fms audio=%.1fs",
                                    (CACurrentMediaTime() - released) * 1000, take.seconds))
                 DispatchQueue.main.async {
                     switch outcome {
-                    case .silence:
-                        AppLog.line("release outcome=silence")
+                    case .silence, .discardedNoise:
                         self.flowBar.setMode(.notice("Nothing heard", symbol: "waveform.slash"))
-                    case .discardedNoise:
-                        AppLog.line("release outcome=noise")
-                        self.flowBar.setMode(.notice("Nothing heard", symbol: "waveform.slash"))
+                        self.finishOperation()
                     case .text(let text):
-                        // Show the check as soon as text is ready. Paste used
-                        // to hold the spinner open, which made translation
-                        // look slower every time WezTerm CLI stalled.
                         self.flowBar.setMode(.success)
+                        // Save and paste concurrently. If delivery fails, the
+                        // text must already be available when we offer History.
+                        let historyReady = DispatchGroup()
+                        historyReady.enter()
+                        HistoryStore.shared.add(text: text, duration: duration, language: snapshot.language, pcm: take.pcm) {
+                            historyReady.leave()
+                        }
                         PasteService.insert(
                             text,
                             into: target,
@@ -411,58 +443,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             afterActivation: reactivated,
                             waitingSince: released
                         ) { outcome in
-                            self.reportPaste(outcome)
-                            self.finishOperation()
+                            historyReady.notify(queue: .main) {
+                                if let error = HistoryStore.shared.lastError {
+                                    self.flowBar.setMode(.failed(error))
+                                }
+                                self.reportPaste(outcome)
+                                self.finishOperation()
+                            }
                         }
-                    }
-                    if case .text = outcome {} else { self.finishOperation() }
-                    self.refreshMenu()
-                }
-                // History is written behind the paste, never ahead of it.
-                if case .text(let text) = outcome {
-                    let url = Self.saveRecording(take)
-                    DispatchQueue.main.async {
-                        HistoryStore.shared.add(text: text, duration: duration, language: snapshot.language, audioURL: url)
-                        if let url { try? FileManager.default.removeItem(at: url) }
-                        self.refreshMenu()
                     }
                 }
             } catch {
-                let kept = Self.saveRecording(take)
+                // A failed take stays in memory only, like a cancelled take.
                 DispatchQueue.main.async {
                     self.finishOperation()
                     self.flowBar.setMode(.failed(Self.friendlyMessage(for: error)))
-                    self.refreshMenu()
-                    AppLog.line("recording retained after transcription failure: \(kept?.lastPathComponent ?? "not saved")")
                 }
             }
         }
     }
 
-    // History keeps its own copy of this file, so the caller deletes it.
-    private static func saveRecording(_ take: Recorder.Take) -> URL? {
-        let url = Config.tmpDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-        do {
-            try Recorder.wav(from: take.pcm).write(to: url)
-            return url
-        } catch {
-            AppLog.line("recording not saved: \(error.localizedDescription)")
-            return nil
-        }
-    }
-
     // Recovery is limited to the selected engine. An error must never load
     // a second model behind the user's selection.
-    private func transcribeWithRecovery(_ source: AudioSource, config: Config) throws -> TranscriptOutcome {
+    private func transcribeWithRecovery(pcm: Data, config: Config) throws -> TranscriptOutcome {
         if let error = config.selectedEngineError { throw error }
         if config.engine == .parakeet {
-            return try Transcriber.transcribe(source, config: config)
+            return try Transcriber.transcribe(pcm: pcm, config: config)
         }
         let selected = config.whisperConfig
         guard engine.ensureReady(config: selected, timeout: 30) else {
             throw TranscriberError.server(engine.lastError ?? "Whisper is unavailable. Check Dictation settings.")
         }
-        return try Transcriber.transcribe(source, config: selected)
+        return try Transcriber.transcribe(pcm: pcm, config: selected)
     }
 
     private static func friendlyMessage(for error: Error) -> String {
@@ -565,15 +577,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shownRemaining = nil
     }
 
+    @MainActor
     private func reportPaste(_ outcome: PasteService.PasteOutcome) {
-        guard outcome == .failed else { return }
-        AppLog.line("paste failed")
-        if config.clipboardBehavior == .never {
-            flowBar.setMode(.failed("Couldn't paste. Your text is in History")) { [weak self] in self?.openMain() }
-        } else if !PasteService.isTrusted() {
-            flowBar.setMode(.notice("Copied. Allow Accessibility to paste", symbol: "doc.on.clipboard")) { [weak self] in self?.openSetup() }
-        } else {
-            flowBar.setMode(.notice("Copied. Press ⌘V to paste", symbol: "doc.on.clipboard"))
+        switch outcome.verified() {
+        case .succeeded, .unknown:
+            break
+        case .history:
+            flowBar.setMode(.failed("Couldn't paste. Open History")) { [weak self] in self?.openMain() }
+        case .copied:
+            if PasteService.isTrusted() {
+                flowBar.setMode(.notice("Copied. Press ⌘V to paste", symbol: "doc.on.clipboard"))
+            } else {
+                flowBar.setMode(.notice("Copied. Allow Accessibility to paste", symbol: "doc.on.clipboard")) { [weak self] in self?.openSetup() }
+            }
         }
     }
 
@@ -677,13 +693,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showSettings(page: String?) {
         captureExternalTarget()
         if settings == nil {
-            let controller = SettingsWindowController(config: config, status: engineStatus)
+            let controller = SettingsWindowController(config: config, status: engineStatus, initialPage: page)
             controller.onApply = { [weak self] next in
                 self?.applySettings(next)
             }
+            controller.onRetry = { [weak self] in
+                guard let self, !self.engineSwitching else { return }
+                if self.recording || self.busy { self.needsEngineRestart = true }
+                else { self.startSelectedEngine() }
+            }
+            controller.showPreferencesError(preferencesError)
             settings = controller
+        } else if let page {
+            settings?.select(page: page)
         }
-        if let page { settings?.select(page: page) }
         NSApp.activate(ignoringOtherApps: true)
         settings?.showWindow(nil)
         settings?.window?.makeKeyAndOrderFront(nil)
@@ -706,6 +729,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mainWindow = window
         }
         NSApp.activate(ignoringOtherApps: true)
+        mainWindow?.setBusy(busy || recording)
         mainWindow?.showWindow(nil)
         mainWindow?.window?.makeKeyAndOrderFront(nil)
     }
@@ -714,6 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         captureExternalTarget()
         if setup == nil {
             let controller = SetupWindowController(hotkeyTitle: config.hotkey.title, status: engineStatus)
+            controller.onOpenSettings = { [weak self] in self?.showSettings(page: "Dictation") }
             controller.onDone = {
                 UserDefaults.standard.set(true, forKey: Self.setupDismissedKey)
             }
@@ -743,24 +768,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         flowBar.setMode(.working)
         transcriptionQueue.async { [weak self] in
             guard let self else { return }
-            var prepared: ImportedAudio?
             do {
                 let audio = try ImportedAudio.prepare(url)
-                prepared = audio
-                let outcome = try self.transcribeWithRecovery(.file(audio.url), config: snapshot)
+                let outcome = try self.transcribeWithRecovery(pcm: audio.pcm, config: snapshot)
                 DispatchQueue.main.async {
                     switch outcome {
                     case .text(let text):
-                        HistoryStore.shared.add(text: text, duration: audio.duration, language: snapshot.language, audioURL: audio.url)
-                        self.flowBar.setMode(.success)
+                        HistoryStore.shared.add(text: text, duration: audio.duration, language: snapshot.language, pcm: audio.pcm) {
+                            if let error = HistoryStore.shared.lastError {
+                                self.flowBar.setMode(.failed(error))
+                            } else {
+                                self.flowBar.setMode(.success)
+                            }
+                            self.finishOperation()
+                        }
                     case .discardedNoise, .silence:
                         self.flowBar.setMode(.notice("No speech found in this file", symbol: "waveform.slash"))
+                        self.finishOperation()
                     }
-                    try? FileManager.default.removeItem(at: audio.url)
-                    self.finishOperation()
                 }
             } catch {
-                if let prepared { try? FileManager.default.removeItem(at: prepared.url) }
                 DispatchQueue.main.async {
                     self.flowBar.setMode(.failed(Self.friendlyMessage(for: error)))
                     self.finishOperation()
@@ -772,11 +799,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func applySettings(_ next: Config) {
         guard next != config else { return }
         let restart = next.engineIdentity != config.engineIdentity
+        do {
+            try next.save()
+        } catch {
+            preferencesError = "Couldn’t save this change. Check free space and folder permissions."
+            settings?.showPreferencesError(preferencesError)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.settings?.update(config: self.config)
+            }
+            return
+        }
+        let previous = config
         config = next
-        config.save()
+        if preferencesError != nil {
+            preferencesError = nil
+            settings?.showPreferencesError(nil)
+        }
         if !recording { applyHotkey() }
-        applyDockVisibility()
-        applyLoginItem()
+        if previous.hideFromDock != config.hideFromDock { applyDockVisibility() }
+        if previous.startAtLogin != config.startAtLogin { applyLoginItem() }
         flowBar.restingMode = config.showBarAlways ? .idle : .hidden
         if !recording && !busy { restBar() }
         settings?.update(config: config)
@@ -797,10 +839,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func pasteHistoryText(_ text: String) {
         guard !busy, !recording else { return }
         busy = true
-        lastExternalTarget?.activate()
-        PasteService.insert(text, into: lastExternalTarget, clipboard: config.clipboardBehavior, afterActivation: true) { [weak self] outcome in
-            self?.reportPaste(outcome)
-            self?.finishOperation()
+        let target = lastExternalTarget
+        target?.activate()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            PasteService.insert(text, into: target, clipboard: self.config.clipboardBehavior, afterActivation: true) { [weak self] outcome in
+                self?.reportPaste(outcome)
+                self?.finishOperation()
+            }
         }
     }
 
@@ -920,6 +966,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     #if DEBUG
+    private var reviewImport: URL? = {
+        let env = ProcessInfo.processInfo.environment
+        guard env["LOWKEY_NO_PASTE"] == "1", let support = env["LOWKEY_SUPPORT_DIRECTORY"],
+              !support.isEmpty, let file = env["LOWKEY_TEST_IMPORT"], !file.isEmpty else { return nil }
+        return URL(fileURLWithPath: file)
+    }()
+
     // Drives the real shortcut handler, recorder and bar through each gesture.
     // It records the room, so it never pastes what it hears.
     private func startGestureAudit() {

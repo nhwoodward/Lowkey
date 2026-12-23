@@ -13,10 +13,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private var importItem: NSToolbarItem?
     private var searchItem: NSSearchToolbarItem?
     private var historyObserver: UUID?
-    private var busy = false
     private var stale = false
 
     private static let importID = NSToolbarItem.Identifier("import")
+    private static let settingsID = NSToolbarItem.Identifier("settings")
     private static let searchID = NSToolbarItem.Identifier("search")
 
     init(hotkeyTitle: String) {
@@ -62,6 +62,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         host.sizingOptions = []
         window.contentView = host
         window.onFind = { [weak self] in self?.searchItem?.beginSearchInteraction() }
+        model.onImport = { [weak self] in self?.importAudio() }
         model.onPaste = { [weak self] item in self?.onPasteItem?(item) }
         model.pasteTargetName = { [weak self] in self?.pasteTargetName?() }
         historyObserver = HistoryStore.shared.observe { [weak self] in self?.historyChanged() }
@@ -83,7 +84,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func setBusy(_ busy: Bool) {
-        self.busy = busy
+        guard model.busy != busy else { return }
+        model.busy = busy
         importItem?.isEnabled = !busy
     }
 
@@ -97,7 +99,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     // Most dictations happen with this window closed, hidden, or covered.
     // It catches up when it can next be seen.
     private func historyChanged() {
-        guard window?.occlusionState.contains(.visible) == true else {
+        let hasActiveItem = model.detail != nil || model.replacement != nil || model.playingID != nil
+        guard hasActiveItem || window?.occlusionState.contains(.visible) == true else {
             stale = true
             return
         }
@@ -115,7 +118,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, Self.importID, Self.searchID]
+        [.flexibleSpace, Self.importID, Self.settingsID, Self.searchID]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -131,13 +134,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             item.image = NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: "Import Audio")
             item.isBordered = true
             item.autovalidates = false
-            item.isEnabled = !busy
+            item.isEnabled = !model.busy
             item.target = self
             item.action = #selector(importAudio)
             importItem = item
             return item
+        case Self.settingsID:
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.label = "Settings"
+            item.toolTip = "Settings… (⌘,)"
+            item.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(openSettings)
+            return item
         case Self.searchID:
             let item = NSSearchToolbarItem(itemIdentifier: id)
+            item.searchField.placeholderString = "Search dictations"
             item.searchField.sendsSearchStringImmediately = true
             item.searchField.target = self
             item.searchField.action = #selector(searchChanged(_:))
@@ -149,8 +162,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         }
     }
 
+    @objc private func openSettings() { onOpenSettings?() }
+
     @objc private func importAudio() {
-        guard let window else { return }
+        guard !model.busy, let window else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.audio]
         panel.canChooseFiles = true

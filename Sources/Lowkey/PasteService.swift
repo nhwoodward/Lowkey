@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 
 struct PasteTarget {
@@ -8,6 +9,7 @@ struct PasteTarget {
     let application: NSRunningApplication?
     var weztermPaneID: String?
     var weztermSocket: String?
+    var requiresCapturedPane = false
 
     var pid: pid_t { application?.processIdentifier ?? 0 }
     var bundleIdentifier: String { application?.bundleIdentifier ?? "" }
@@ -42,7 +44,19 @@ struct PasteTarget {
     }
 
     var isWezTerm: Bool {
-        weztermPaneID != nil || "\(bundleIdentifier) \(localizedName)".lowercased().contains("wezterm")
+        weztermPaneID != nil || bundleIdentifier.lowercased() == "com.github.wez.wezterm"
+            || localizedName.lowercased() == "wezterm"
+    }
+
+    func permitsWeztermDelivery(to pane: String, socket: String?) -> Bool {
+        guard let socket, let paneNumber = UInt64(pane), String(paneNumber) == pane else { return false }
+        // Pane numbers are local to a single WezTerm instance. Reuse only
+        // the captured pane on the original endpoint. History paste has no
+        // preselected pane, so it uses the current one.
+        if let weztermPaneID {
+            return weztermPaneID == pane && weztermSocket == socket
+        }
+        return !requiresCapturedPane && weztermSocket == nil
     }
 }
 
@@ -67,14 +81,89 @@ enum PasteService {
         }
     }
 
-    // `afterActivation` says the caller just brought the target forward.
-    // `waitingSince` is when the user's wait began, for the timing log.
+    enum PasteOutcome: Equatable {
+        case succeeded
+        case unknown
+        case copied(changeCount: Int)
+        case history
+
+        // Saving History may outlast the paste. Check ownership again when
+        // the result actually reaches the UI.
+        @MainActor
+        func verified(on board: NSPasteboard? = nil) -> PasteOutcome {
+            if case .copied(let count) = self, (board ?? .general).changeCount != count {
+                return .history
+            }
+            return self
+        }
+    }
+
+    enum Attempt { case succeeded, failed, unknown }
+
+    // Keep the requested policy and clipboard ownership together until delivery
+    // completes. A change in Settings midway through a paste affects the next one.
+    @MainActor
+    final class DeliveryClipboard {
+        private let board: NSPasteboard?
+        private let initialCount: Int?
+        private let behavior: ClipboardBehavior
+        private var snapshot: ClipboardSnapshot?
+
+        init(_ behavior: ClipboardBehavior, board: NSPasteboard? = nil) {
+            self.behavior = behavior
+            self.board = behavior == .never ? nil : (board ?? .general)
+            initialCount = self.board?.changeCount
+        }
+
+        func stage(_ text: String, forKeystroke: Bool) -> Bool {
+            guard let board, board.changeCount == initialCount else { return false }
+            snapshot = writeClipboard(text, board: board, preserving: forKeystroke && behavior == .ifPasteFails)
+            return contains(text)
+        }
+
+        func contains(_ text: String) -> Bool {
+            guard let board, let snapshot else { return false }
+            return snapshot.contains(text, on: board)
+        }
+
+        func finish(_ attempt: Attempt, text: String, completion: ((PasteOutcome) -> Void)?) {
+            // Direct delivery can finish without ever writing to the clipboard.
+            if snapshot == nil, behavior == .always || attempt == .failed {
+                _ = stage(text, forKeystroke: false)
+            }
+            switch attempt {
+            case .failed:
+                if let snapshot, contains(text) {
+                    completion?(.copied(changeCount: snapshot.writtenChangeCount))
+                } else {
+                    completion?(.history)
+                }
+            case .unknown:
+                // Unreadable fields are common. A second attempt could duplicate text.
+                completion?(.unknown)
+            case .succeeded:
+                guard behavior == .ifPasteFails, let snapshot, let board else {
+                    completion?(.succeeded)
+                    return
+                }
+                // Give the destination time to consume the paste event. Never
+                // restore over something the user has subsequently copied.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    restoreClipboard(snapshot, board: board)
+                    completion?(.succeeded)
+                }
+            }
+        }
+    }
+
+    @MainActor
     static func insert(
         _ text: String,
-        into target: PasteTarget? = nil,
+        into target: PasteTarget?,
         clipboard: ClipboardBehavior,
         afterActivation: Bool = false,
         waitingSince: CFTimeInterval = CACurrentMediaTime(),
+        board: NSPasteboard? = nil,
         completion: ((PasteOutcome) -> Void)? = nil
     ) {
         guard !text.isEmpty else {
@@ -82,96 +171,72 @@ enum PasteService {
             return
         }
         #if DEBUG
-        // Review and audit runs must never type into, or overwrite the
-        // clipboard of, whatever app happens to be in front.
         if ProcessInfo.processInfo.environment["LOWKEY_NO_PASTE"] == "1" {
             log("insert skipped LOWKEY_NO_PASTE len=\(text.count)")
             DispatchQueue.main.async { completion?(.unknown) }
             return
         }
         #endif
-
+        let transfer = DeliveryClipboard(clipboard, board: board)
         deliveryQueue.async {
-            let destination = target ?? DispatchQueue.main.sync { PasteTarget.capture() }
-            log("insert len=\(text.count) app=\(destination.localizedName) pid=\(destination.pid) pane=\(destination.weztermPaneID ?? "-") trusted=\(isTrusted()) clipboard=\(clipboard.rawValue)")
-
-            // Always park the transcript on the clipboard first. What was
-            // there is saved only if this behavior can put it back.
-            let previous = DispatchQueue.main.sync { writeClipboard(text, preserving: clipboard != .always) }
-
-            guard destination.isValidDestination else {
-                log("destination unavailable, terminated, or is Lowkey; preserving transcript without typing")
-                finishOnMain(previous, clipboard: clipboard, expected: text, outcome: .failed, completion: completion)
-                return
+            // A missing captured target must never be replaced with whichever
+            // app happens to be frontmost after transcription.
+            let result = deliver(text, to: target, afterActivation: afterActivation,
+                                 directOnly: clipboard == .never, transfer: transfer, waitingSince: waitingSince)
+            log("paste outcome=\(result) clipboard=\(clipboard.rawValue)")
+            DispatchQueue.main.async {
+                transfer.finish(result, text: text, completion: completion)
             }
-            if destination.isWezTerm {
-                let routing = weztermRouting()
-                if let routing, let pane = destination.weztermPaneID,
-                   destination.weztermSocket == routing.socket,
-                   sendViaWezterm(text, pane: pane, routing: routing) {
-                    log("wezterm send-text pane=\(pane) wait=\(milliseconds(since: waitingSince))ms")
-                    finishOnMain(previous, clipboard: clipboard, expected: text, outcome: .succeeded, completion: completion)
-                    return
-                }
-                log("wezterm send-text failed, falling through to keystroke")
-            }
-
-            // An app that kept focus, with no modifier held, can take the
-            // keystroke at once. A target that was just brought forward, or
-            // a key the user has only now let go of, gets a moment to settle.
-            let heldModifiers = waitForModifiersToClear()
-            if afterActivation || heldModifiers || !destinationStillFocused(destination) {
-                Thread.sleep(forTimeInterval: settleDelay)
-            }
-
-            guard destinationStillFocused(destination) else {
-                log("destination changed; preserving transcript without typing")
-                finishOnMain(previous, clipboard: clipboard, expected: text, outcome: .failed, completion: completion)
-                return
-            }
-
-            // PASTE CONTRACT: the keystroke never waits on, or is skipped
-            // because of, an accessibility probe. AX lies for WezTerm, Zen,
-            // Notes, and Chromium, and an app that ignores it holds each call
-            // until the timeout. Clipboard is already filled. Worst case the
-            // user Cmd+V.
-            var outcome = PasteOutcome.failed
-            if isTrusted() {
-                let sent = DispatchQueue.main.sync { () -> Bool in
-                    guard destinationStillFocused(destination),
-                          NSPasteboard.general.changeCount == previous.writtenChangeCount else { return false }
-                    pasteFromClipboardVoiceInk()
-                    return true
-                }
-                if sent {
-                    log("keystroke sent wait=\(milliseconds(since: waitingSince))ms")
-                    outcome = detectKeystrokeOutcome(text: text)
-                }
-            }
-
-            finishOnMain(previous, clipboard: clipboard, expected: text, outcome: outcome, completion: completion)
         }
+    }
+
+    private static func deliver(
+        _ text: String, to target: PasteTarget?, afterActivation: Bool,
+        directOnly: Bool, transfer: DeliveryClipboard, waitingSince: CFTimeInterval
+    ) -> Attempt {
+        guard let target, target.isValidDestination else { return .failed }
+        if afterActivation || !destinationStillFocused(target) {
+            Thread.sleep(forTimeInterval: settleDelay)
+        }
+        guard destinationStillFocused(target) else { return .failed }
+        if target.isWezTerm {
+            // A CLI timeout does not prove nothing was inserted. Never retry
+            // into a different pane or send a second copy via Command-V.
+            guard let routing = weztermRouting(pid: target.pid),
+                  let pane = focusedWeztermPane(using: routing),
+                  target.permitsWeztermDelivery(to: pane, socket: routing.socket),
+                  destinationStillFocused(target) else { return .failed }
+            let sent = sendViaWezterm(text, pane: pane, routing: routing)
+            log("wezterm sent=\(sent) pane=\(pane) wait=\(milliseconds(since: waitingSince))ms")
+            return sent ? .succeeded : .failed
+        }
+
+        guard isTrusted() else { return .failed }
+        if directOnly {
+            return FocusedField.insert(text, into: target) ? .succeeded : .failed
+        }
+
+        // Keep AX probes off the keystroke path. A stalled accessibility
+        // provider must not block the app or delay a regular paste.
+        if waitForModifiersToClear() {
+            Thread.sleep(forTimeInterval: settleDelay)
+        }
+        let ready = DispatchQueue.main.sync {
+            destinationStillFocused(target) && !modifiersHeld() && transfer.stage(text, forKeystroke: true)
+        }
+        guard ready, destinationStillFocused(target), !modifiersHeld() else { return .failed }
+        // Keep the key spacing sleeps off the UI thread. Recheck ownership
+        // after Command goes down, immediately before posting V.
+        let sent = postPasteKeystroke {
+            DispatchQueue.main.sync { destinationStillFocused(target) && transfer.contains(text) }
+        }
+        guard sent else { return .failed }
+        log("keystroke sent wait=\(milliseconds(since: waitingSince))ms")
+        return detectKeystrokeOutcome(text: text, target: target)
     }
 
     private static func destinationStillFocused(_ target: PasteTarget) -> Bool {
-        target.matches(NSWorkspace.shared.frontmostApplication)
-    }
-
-    enum PasteOutcome: String {
-        case succeeded
-        case failed
-        case unknown
-    }
-
-    private static func shouldRestore(_ behavior: ClipboardBehavior, outcome: PasteOutcome) -> Bool {
-        switch behavior {
-        case .always:
-            return false
-        case .never:
-            return true
-        case .ifPasteFails:
-            return outcome == .succeeded
-        }
+        target.matches(NSWorkspace.shared.frontmostApplication) && !IsSecureEventInputEnabled()
     }
 
     private static func milliseconds(since start: CFTimeInterval) -> Int {
@@ -182,8 +247,9 @@ enum PasteService {
     // paste.log showed 6-7s freezes when a probe ran under
     // DispatchQueue.main.sync: the AX round trip to WezTerm hit its 6s
     // default timeout while the main thread sat blocked.
-    private static func detectKeystrokeOutcome(text: String) -> PasteOutcome {
+    private static func detectKeystrokeOutcome(text: String, target: PasteTarget) -> Attempt {
         Thread.sleep(forTimeInterval: 0.08)
+        guard destinationStillFocused(target) else { return .unknown }
         let after = FocusedField.probe()
         guard after.hasFocus, let value = after.value else {
             // No readable field. The keystroke may still have landed
@@ -192,20 +258,6 @@ enum PasteService {
         }
         if value.contains(text) { return .succeeded }
         return .failed
-    }
-
-    private static func finishOnMain(
-        _ previous: ClipboardSnapshot,
-        clipboard: ClipboardBehavior,
-        expected: String,
-        outcome: PasteOutcome,
-        completion: ((PasteOutcome) -> Void)?
-    ) {
-        let restore = shouldRestore(clipboard, outcome: outcome)
-        log("paste outcome=\(outcome.rawValue) restore=\(restore)")
-        DispatchQueue.main.async {
-            finishRestore(previous, enabled: restore, expected: expected, completion: completion, outcome: outcome)
-        }
     }
 
     private struct WeztermRouting {
@@ -217,17 +269,13 @@ enum PasteService {
         }
     }
 
-    private static func weztermRouting() -> WeztermRouting? {
-        guard let binary = weztermBinary() else { return nil }
-        return WeztermRouting(binary: binary, environment: weztermEnvironment())
+    private static func weztermRouting(pid: pid_t) -> WeztermRouting? {
+        guard let binary = weztermBinary(), let environment = weztermEnvironment(pid: pid) else { return nil }
+        return WeztermRouting(binary: binary, environment: environment)
     }
 
-    static func focusedWeztermPane() -> String? {
-        focusedWeztermPaneInfo()?.id
-    }
-
-    static func focusedWeztermPaneInfo() -> (id: String, socket: String?)? {
-        guard let routing = weztermRouting(), let id = focusedWeztermPane(using: routing) else {
+    static func focusedWeztermPaneInfo(pid: pid_t) -> (id: String, socket: String?)? {
+        guard let routing = weztermRouting(pid: pid), let id = focusedWeztermPane(using: routing) else {
             return nil
         }
         return (id: id, socket: routing.socket)
@@ -238,17 +286,19 @@ enum PasteService {
             log("wezterm list-clients failed")
             return nil
         }
+        return focusedPaneID(in: clients)
+    }
+
+    static func focusedPaneID(in clients: [[String: Any]]) -> String? {
         let ranked = clients.compactMap { row -> (id: String, idle: Double)? in
-            guard let id = row["focused_pane_id"] else { return nil }
+            guard let raw = row["focused_pane_id"], let id = UInt64(String(describing: raw)) else { return nil }
             let idle = idleSeconds(row["idle_time"])
-            return (id: String(describing: id), idle: idle)
+            return (id: String(id), idle: idle)
         }
         .sorted { $0.idle < $1.idle }
-        if let best = ranked.first {
-            log("focused wezterm pane=\(best.id) idle=\(best.idle)")
-            return best.id
-        }
-        return nil
+        guard let best = ranked.first,
+              !ranked.contains(where: { $0.id != best.id && $0.idle == best.idle }) else { return nil }
+        return best.id
     }
 
     private static func idleSeconds(_ value: Any?) -> Double {
@@ -284,48 +334,49 @@ enum PasteService {
     struct ClipboardSnapshot {
         let items: [[NSPasteboard.PasteboardType: Data]]
         let writtenChangeCount: Int
+
+        func contains(_ text: String, on board: NSPasteboard) -> Bool {
+            board.changeCount == writtenChangeCount && board.string(forType: .string) == text
+        }
     }
 
     // Saving reads every representation of whatever is on the clipboard,
     // which can be large. Pass `preserving: false` when it will not be restored.
     @discardableResult
-    static func writeClipboard(_ text: String, board: NSPasteboard = .general, preserving: Bool = true) -> ClipboardSnapshot {
+    static func writeClipboard(_ text: String, board: NSPasteboard = .general, preserving: Bool = true) -> ClipboardSnapshot? {
+        let previousCount = board.changeCount
         let saved = !preserving ? [] : (board.pasteboardItems ?? []).map { item in
             Dictionary(uniqueKeysWithValues: item.types.compactMap { type in item.data(forType: type).map { (type, $0) } })
         }
         let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
         let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
         let autoGenerated = NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")
-        board.declareTypes([.string, transient, concealed, autoGenerated], owner: nil)
+        // Requesting a promised representation can block while its provider
+        // generates data. A copy during that wait belongs to the user.
+        guard board.changeCount == previousCount else { return nil }
+        let count = board.declareTypes([.string, transient, concealed, autoGenerated], owner: nil)
         board.setString(text, forType: .string)
         for type in [transient, concealed, autoGenerated] { board.setString("", forType: type) }
-        return ClipboardSnapshot(items: saved, writtenChangeCount: board.changeCount)
+        return ClipboardSnapshot(items: saved, writtenChangeCount: count)
     }
 
     static func restoreClipboard(_ saved: ClipboardSnapshot, board: NSPasteboard = .general) {
         guard board.changeCount == saved.writtenChangeCount else { return }
-        board.clearContents()
         let items = saved.items.map { representations -> NSPasteboardItem in
             let item = NSPasteboardItem()
             for (type, data) in representations { item.setData(data, forType: type) }
             return item
         }
+        guard board.changeCount == saved.writtenChangeCount else { return }
+        board.clearContents()
         if !items.isEmpty { board.writeObjects(items) }
     }
 
-    private static func finishRestore(
-        _ previous: ClipboardSnapshot,
-        enabled: Bool,
-        expected: String,
-        completion: ((PasteOutcome) -> Void)?,
-        outcome: PasteOutcome
-    ) {
-        if enabled {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                restoreClipboard(previous)
-                completion?(outcome)
-            }
-        } else { completion?(outcome) }
+    private static func modifiersHeld() -> Bool {
+        let ns = NSEvent.modifierFlags.intersection([.command, .option, .shift, .control])
+        let cg = CGEventSource.flagsState(.combinedSessionState)
+            .intersection([.maskCommand, .maskAlternate, .maskShift, .maskControl])
+        return !ns.isEmpty || !cg.isEmpty
     }
 
     // Returns whether a modifier was down when the wait began.
@@ -334,31 +385,33 @@ enum PasteService {
         let deadline = Date().addingTimeInterval(1.0)
         var held = false
         while Date() < deadline {
-            let ns = NSEvent.modifierFlags.intersection([.command, .option, .shift, .control])
-            let cg = CGEventSource.flagsState(.combinedSessionState)
-                .intersection([.maskCommand, .maskAlternate, .maskShift, .maskControl])
-            if ns.isEmpty && cg.isEmpty { return held }
+            if !modifiersHeld() { return held }
             held = true
             Thread.sleep(forTimeInterval: 0.025)
         }
         return held
     }
 
-    private static func pasteFromClipboardVoiceInk() {
+    private static func postPasteKeystroke(stillCurrent: () -> Bool) -> Bool {
         let source = CGEventSource(stateID: .privateState)
         guard
             let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true),
             let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
             let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false),
             let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false)
-        else { return }
+        else { return false }
         cmdDown.flags = .maskCommand
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
-        for event in [cmdDown, vDown, vUp, cmdUp] {
-            event.post(tap: .cghidEventTap)
-            usleep(keyGap)
-        }
+        cmdDown.post(tap: .cghidEventTap)
+        defer { cmdUp.post(tap: .cghidEventTap) }
+        usleep(keyGap)
+        guard stillCurrent() else { return false }
+        vDown.post(tap: .cghidEventTap)
+        usleep(keyGap)
+        vUp.post(tap: .cghidEventTap)
+        usleep(keyGap)
+        return true
     }
 
     private static func weztermBinary() -> String? {
@@ -370,11 +423,8 @@ enum PasteService {
         return paths.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    private static func sendViaWezterm(_ text: String, pane: String?, routing: WeztermRouting) -> Bool {
-        var arguments = ["cli", "send-text"]
-        if let pane {
-            arguments += ["--pane-id", pane]
-        }
+    private static func sendViaWezterm(_ text: String, pane: String, routing: WeztermRouting) -> Bool {
+        let arguments = ["cli", "send-text", "--pane-id", pane]
         let result = TimedProcess.run(
             executable: routing.binary,
             arguments: arguments,
@@ -383,7 +433,7 @@ enum PasteService {
             timeout: 3.0
         )
         if result.status != 0 {
-            log("wezterm send-text status=\(result.status) pane=\(pane ?? "-")")
+            log("wezterm send-text status=\(result.status) pane=\(pane)")
         }
         return result.status == 0
     }
@@ -411,39 +461,58 @@ enum PasteService {
         }
     }
 
-    private static func weztermEnvironment() -> [String: String] {
+    // Do not send a transcript to a different GUI instance simply because
+    // its socket is newer or was inherited from the launching shell.
+    private static func weztermEnvironment(pid: pid_t) -> [String: String]? {
+        guard pid > 0 else { return nil }
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "WEZTERM_PANE")
-
-        if let inherited = env["WEZTERM_UNIX_SOCKET"], isLiveWeztermSocket(at: inherited) {
+        let name = "gui-sock-\(pid)"
+        if let inherited = env["WEZTERM_UNIX_SOCKET"],
+           (inherited as NSString).lastPathComponent == name, isLiveWeztermSocket(at: inherited) {
             return env
         }
-        env.removeValue(forKey: "WEZTERM_UNIX_SOCKET")
-
-        let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".local/share/wezterm", isDirectory: true)
-        let socks = (try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey]
-        )) ?? []
-        let newest = socks
-            .filter {
-                $0.lastPathComponent.hasPrefix("gui-sock-") &&
-                isLiveWeztermSocket(at: $0.path)
-            }
-            .max { a, b in
-                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return da < db
-            }
-
-        if let newest {
-            env["WEZTERM_UNIX_SOCKET"] = newest.path
+        let directory = env["XDG_RUNTIME_DIR"].map { URL(fileURLWithPath: $0).appendingPathComponent("wezterm") }
+        let standard = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/share/wezterm")
+        for base in [directory, standard].compactMap({ $0 }) {
+            let path = base.appendingPathComponent(name).path
+            guard isLiveWeztermSocket(at: path) else { continue }
+            env["WEZTERM_UNIX_SOCKET"] = path
+            return env
         }
-        return env
+        return nil
     }
 
     private enum FocusedField {
+        // Never mode can replace a selection in accessible native text
+        // fields without publishing the transcript on any pasteboard.
+        static func insert(_ text: String, into target: PasteTarget) -> Bool {
+            guard target.pid > 0 else { return false }
+            let app = AXUIElementCreateApplication(target.pid)
+            AXUIElementSetMessagingTimeout(app, 0.35)
+            func focusedElement() -> AXUIElement? {
+                var element: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &element) == .success,
+                      let element, CFGetTypeID(element) == AXUIElementGetTypeID() else { return nil }
+                return (element as! AXUIElement)
+            }
+            guard let field = focusedElement() else { return false }
+            AXUIElementSetMessagingTimeout(field, 0.35)
+            var role: CFTypeRef?
+            var subrole: CFTypeRef?
+            var writable = DarwinBoolean(false)
+            let selection = kAXSelectedTextAttribute as CFString
+            guard AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role) == .success,
+                  let roleName = role as? String, [kAXTextFieldRole, kAXTextAreaRole].contains(roleName) else { return false }
+            let subroleStatus = AXUIElementCopyAttributeValue(field, kAXSubroleAttribute as CFString, &subrole)
+            guard [.success, .attributeUnsupported, .noValue].contains(subroleStatus),
+                  subrole as? String != kAXSecureTextFieldSubrole,
+                  AXUIElementIsAttributeSettable(field, selection, &writable) == .success, writable.boolValue,
+                  let current = focusedElement(), CFEqual(current, field),
+                  destinationStillFocused(target) else { return false }
+            return AXUIElementSetAttributeValue(field, selection, text as CFString) == .success
+        }
+
         struct Probe {
             var hasFocus: Bool
             var value: String?
@@ -574,6 +643,11 @@ enum TimedProcess {
             let count = Darwin.read(readFD, &buffer, buffer.count)
             guard count > 0 else { break }
             data.append(contentsOf: buffer.prefix(count))
+        }
+        // A successful exit cannot confirm delivery of bytes that never
+        // reached the pipe. This can happen when a CLI exits early.
+        if let stdin, offset != stdin.count, process.terminationStatus == 0 {
+            return Result(status: -1, stdout: data)
         }
         return Result(status: process.terminationStatus, stdout: data)
     }

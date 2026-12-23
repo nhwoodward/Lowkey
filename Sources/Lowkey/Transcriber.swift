@@ -12,12 +12,6 @@ enum TranscriptOutcome: Equatable {
     case discardedNoise
 }
 
-// Live dictation hands over samples still in memory; an import is a WAV on disk.
-enum AudioSource {
-    case file(URL)
-    case pcm(Data)
-}
-
 enum Transcriber {
     private static let touchLock = NSLock()
     private static var lastEngineTouch = Date.distantPast
@@ -69,21 +63,17 @@ enum Transcriber {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 10
         request.httpBody = body
-        Metrics.session.dataTask(with: request) { _, _, _ in
+        localSession.dataTask(with: request) { _, _, _ in
             AppLog.line("engine warmup done")
         }.resume()
     }
 
-    static func transcribe(_ source: AudioSource, config: Config) throws -> TranscriptOutcome {
+    static func transcribe(pcm: Data, config: Config) throws -> TranscriptOutcome {
         if let error = config.selectedEngineError { throw error }
         defer { touchEngine() }
         let started = Date()
         // Sizes are those of the WAV file, header included.
-        let bytes: Int
-        switch source {
-        case .file(let url): bytes = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        case .pcm(let pcm): bytes = pcm.count + 44
-        }
+        let bytes = pcm.count + 44
         guard bytes >= 6444 else { return .silence }
         // ~3 minutes of 16 kHz mono PCM plus a WAV header.
         guard bytes < 6_000_000 else {
@@ -95,11 +85,7 @@ enum Transcriber {
             // FluidAudio requires at least 300 ms of 16 kHz PCM. A short tap
             // must not become an engine failure or wake another recognizer.
             guard bytes >= 9644 else { return .silence }
-            let raw: String
-            switch source {
-            case .file(let url): raw = try ParakeetEngine.shared.transcribe(fileURL: url)
-            case .pcm(let pcm): raw = try ParakeetEngine.shared.transcribe(pcm: pcm)
-            }
+            let raw = try ParakeetEngine.shared.transcribe(pcm: pcm)
             let outcome = finish(raw, config: config)
             AppLog.line(String(
                 format: "transcribe ok=%.2fs bytes=%d outcome=%@ engine=parakeet",
@@ -107,11 +93,7 @@ enum Transcriber {
             return outcome
         }
 
-        let audio: Data
-        switch source {
-        case .file(let url): audio = try Data(contentsOf: url)
-        case .pcm(let pcm): audio = Recorder.wav(from: pcm)
-        }
+        let audio = Recorder.wav(from: pcm)
 
         let boundary = "Boundary-\(UUID().uuidString)"
         var body = Data()
@@ -161,7 +143,7 @@ enum Transcriber {
 
         let reply = HTTPReply()
         let sem = DispatchSemaphore(value: 0)
-        let task = Metrics.session.dataTask(with: request) { data, response, error in
+        let task = localSession.dataTask(with: request) { data, response, error in
             reply.set(data: data, response: response, error: error)
             sem.signal()
         }
@@ -212,16 +194,25 @@ enum Transcriber {
         }
     }
 
+    // Keep audio, spelling hints and health probes on the local endpoint.
+    static let localSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        configuration.urlCache = nil
+        configuration.httpShouldSetCookies = false
+        return URLSession(configuration: configuration, delegate: Metrics(), delegateQueue: nil)
+    }()
+
     // Diagnostic instrumentation: splits every request into connect / send /
     // server-wait / receive and records the 1-minute load average, so a slow
     // dictation shows WHERE the time went instead of one opaque number.
     private final class Metrics: NSObject, URLSessionTaskDelegate {
-        static let shared = Metrics()
-        static let session = URLSession(
-            configuration: .default,
-            delegate: Metrics.shared,
-            delegateQueue: nil
-        )
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
 
         func urlSession(
             _ session: URLSession,
@@ -230,7 +221,7 @@ enum Transcriber {
         ) {
             // .last, not .first: internal retries append transactions and the
             // final one is the exchange that actually reached the server.
-            guard let t = metrics.transactionMetrics.last else { return }
+            guard task.originalRequest?.httpMethod == "POST", let t = metrics.transactionMetrics.last else { return }
             func ms(_ a: Date?, _ b: Date?) -> String {
                 guard let a, let b else { return "-" }
                 return String(format: "%.0f", b.timeIntervalSince(a) * 1000)

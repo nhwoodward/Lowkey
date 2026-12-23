@@ -11,8 +11,7 @@ REPO="${LOWKEY_REPO:-https://github.com/nhwoodward/Lowkey.git}"
 SRC="${LOWKEY_DIR:-$HOME/src/Lowkey}"
 SUPPORT="${HOME}/Library/Application Support/Lowkey"
 LEGACY="${HOME}/Library/Application Support/Whisperly"
-# Whisper is the fallback engine; Parakeet (the primary engine, on the
-# Neural Engine) downloads its own weights on first launch.
+# Install Whisper locally. Lowkey manages the Parakeet download on Apple silicon.
 MODEL="${SUPPORT}/models/ggml-small.en-q5_1.bin"
 MODEL_URL="${LOWKEY_MODEL_URL:-https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin}"
 MIN_MODEL_BYTES=100000000
@@ -34,7 +33,7 @@ if ! xcode-select -p >/dev/null 2>&1; then
 fi
 
 if ! command -v whisper-server >/dev/null 2>&1; then
-    info "Installing whisper-cpp (local fallback engine)"
+    info "Installing whisper-cpp for local dictation"
     brew install whisper-cpp
 fi
 
@@ -53,7 +52,6 @@ fi
 if [[ -d "${LEGACY}" && ! -d "${SUPPORT}" ]]; then
     info "Moving Application Support from Whisperly to Lowkey"
     mv "${LEGACY}" "${SUPPORT}"
-    rm -rf "${SUPPORT}/signing"
 fi
 
 mkdir -p "${SUPPORT}/models"
@@ -68,7 +66,7 @@ if [[ -f "${MODEL}" ]]; then
 fi
 
 if (( need_model )); then
-    info "Downloading ggml-small.en-q5_1.bin (~181 MB) for the fallback engine. This happens once."
+    info "Downloading the English Whisper model (~181 MB)"
     tmp="$(mktemp "${TMPDIR:-/tmp}/lowkey-model.XXXXXX")"
     trap 'rm -f "${tmp}"' EXIT
     curl -fL --progress-bar -o "${tmp}" "${MODEL_URL}"
@@ -81,14 +79,15 @@ if (( need_model )); then
 fi
 
 info "Building and installing Lowkey.app"
-pkill -x Lowkey 2>/dev/null || true
-pkill -x Whisperly 2>/dev/null || true
 "${SRC}/Scripts/bundle.sh"
 
 open "${HOME}/Applications/Lowkey.app"
 
 print -r -- ""
 print -r -- "Lowkey is installed."
-print -r -- "First launch downloads the Parakeet model (~500 MB, once); Whisper covers dictation until it lands."
-print -r -- "Hold Right Command, speak, release."
+print -r -- "Choose a speech engine in Settings > Dictation."
+if [[ "$(uname -m)" == arm64 ]]; then
+    print -r -- "Parakeet downloads its model (~500 MB) the first time you use it."
+fi
 print -r -- "Grant Microphone and Accessibility when macOS asks."
+print -r -- "When the engine is ready, hold Right Command, speak, then release."

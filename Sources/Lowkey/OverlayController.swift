@@ -16,7 +16,6 @@ final class FlowBarController: NSObject {
     private(set) var mode: FlowBarMode = .hidden
     private var panel: NSPanel?
     private let chrome = FlowBarContent()
-    private var glass: NSView?
     private var dismissWork: DispatchWorkItem?
     private var messageAction: (() -> Void)?
     private var waveClock: CADisplayLink?
@@ -35,11 +34,24 @@ final class FlowBarController: NSObject {
         messageAction = action
         let previous = mode
         mode = next
-        if next != .listening { chrome.setListeningAccessory(handsFree: false, remaining: nil) }
         if next == .hidden {
-            chrome.apply(.hidden)
             stopWaveClock()
-            panel?.orderOut(nil)
+            guard let panel, panel.isVisible else { return }
+            panel.ignoresMouseEvents = true
+            let ticket = generation
+            let finish = { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                self.panel?.orderOut(nil)
+                self.chrome.apply(.hidden)
+            }
+            if reducedMotion { finish() }
+            else {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.14
+                    context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    panel.animator().alphaValue = 0
+                } completionHandler: { finish() }
+            }
             return
         }
         if panel == nil { build() }
@@ -47,10 +59,21 @@ final class FlowBarController: NSObject {
             screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
         }
         chrome.apply(next, animated: previous != .hidden && !reducedMotion)
-        if next == .listening { startWaveClock() } else { stopWaveClock() }
+        if next == .listening && !reducedMotion { startWaveClock() } else { stopWaveClock() }
         panel?.ignoresMouseEvents = next == .working || next == .success
         updateFrame(animated: previous != .hidden)
-        panel?.orderFrontRegardless()
+        if previous == .hidden && !reducedMotion {
+            if panel?.isVisible != true { panel?.alphaValue = 0 }
+            panel?.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel?.animator().alphaValue = 1
+            }
+        } else {
+            panel?.alphaValue = 1
+            panel?.orderFrontRegardless()
+        }
         switch next {
         case .success: rest(after: 1.0)
         case .notice: rest(after: 4)
@@ -64,7 +87,7 @@ final class FlowBarController: NSObject {
     func setListeningAccessory(handsFree: Bool, remaining: Int?) {
         guard mode == .listening else { return }
         let before = chrome.preferredSize
-        chrome.setListeningAccessory(handsFree: handsFree, remaining: remaining)
+        chrome.setListeningAccessory(handsFree: handsFree, remaining: remaining, animated: !reducedMotion)
         if chrome.preferredSize != before { updateFrame(animated: true) }
     }
 
@@ -82,8 +105,8 @@ final class FlowBarController: NSObject {
             panel?.setFrame(rect, display: true)
         } else {
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.18
-                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1)
+                context.duration = 0.21
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.8, 0.24, 1)
                 panel?.animator().setFrame(rect, display: true)
             }
         }
@@ -93,8 +116,9 @@ final class FlowBarController: NSObject {
         guard mode == .listening, !samples.isEmpty else { return }
         incoming = (0..<18).map { index in
             let mapped = min(samples.count - 1, index * samples.count / 18)
-            return max(0, min(1, samples[mapped]))
+            return samples[mapped].isFinite ? max(0, min(1, samples[mapped])) : 0
         }
+        if waveClock == nil { chrome.waveform.bars = incoming }
     }
 
     func resetLevels() {
@@ -141,11 +165,12 @@ final class FlowBarController: NSObject {
         for i in levels.indices {
             // Fast attack, gentle release. Use elapsed time so delayed frames
             // catch up instead of adding another frame's worth of lag.
-            let response = incoming[i] > levels[i] ? 0.012 : 0.060
+            let response = incoming[i] > levels[i] ? 0.022 : 0.085
             let blend = CGFloat(1 - exp(-elapsed / response))
             levels[i] += (incoming[i] - levels[i]) * blend
+            if abs(incoming[i] - levels[i]) < 0.002 { levels[i] = incoming[i] }
         }
-        chrome.waveform.bars = levels
+        if chrome.waveform.bars != levels { chrome.waveform.bars = levels }
     }
 
     private func build() {
@@ -185,7 +210,6 @@ final class FlowBarController: NSObject {
             material.topAnchor.constraint(equalTo: root.topAnchor, constant: 6),
             material.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -6),
         ])
-        self.glass = material
         panel.contentView = root
         self.panel = panel
     }
@@ -274,7 +298,7 @@ final class FlowBarContent: NSView {
         label.lineBreakMode = .byClipping
         stopGlyph.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: nil)
         stopGlyph.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-        stopGlyph.contentTintColor = .labelColor
+        stopGlyph.contentTintColor = .systemRed
         countdown.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         countdown.textColor = .systemOrange
         countdown.alignment = .center
@@ -304,13 +328,19 @@ final class FlowBarContent: NSView {
     @objc private func stopAction() { onStop?() }
     @objc private func messageAction() { onMessageClick?() }
 
-    func setListeningAccessory(handsFree: Bool, remaining: Int?) {
+    func setListeningAccessory(handsFree: Bool, remaining: Int?, animated: Bool = false) {
+        let hadCountdown = self.remaining != nil
+        let hadStop = self.handsFree && !hadCountdown
         self.handsFree = handsFree
         self.remaining = remaining
         guard mode == .listening else { return }
         stopGlyph.isHidden = !handsFree || remaining != nil
         countdown.isHidden = remaining == nil
         countdown.stringValue = remaining.map(String.init) ?? ""
+        if animated {
+            if !hadStop && !stopGlyph.isHidden { fadeIn(stopGlyph, delay: 0.08) }
+            if !hadCountdown && !countdown.isHidden { fadeIn(countdown) }
+        }
         let listening = handsFree ? "Listening hands-free" : "Listening"
         setAccessibilityLabel(remaining.map { "\(listening), \($0) seconds left" } ?? listening)
         recordingSurface.setAccessibilityHelp(remaining.map { "\($0) seconds left. Click the voice bar to finish." }
@@ -321,6 +351,10 @@ final class FlowBarContent: NSView {
     func apply(_ mode: FlowBarMode, animated: Bool = false) {
         let previous = self.mode
         self.mode = mode
+        if mode != .listening {
+            handsFree = false
+            remaining = nil
+        }
         for view in subviews {
             // Completion can arrive during the spinner's entrance. Keep its
             // visibility and opacity continuous while the ring becomes a check.
@@ -335,6 +369,7 @@ final class FlowBarContent: NSView {
         switch mode {
         case .idle, .hidden:
             start.isHidden = false
+            if animated { fadeIn(start) }
             setAccessibilityLabel("Start dictation")
         case .listening:
             waveform.isHidden = false
@@ -426,7 +461,8 @@ final class FlowBarContent: NSView {
         fade.fromValue = 0
         fade.toValue = 1
         fade.duration = 0.12
-        fade.beginTime = CACurrentMediaTime() + delay
+        fade.beginTime = (view.layer?.convertTime(CACurrentMediaTime(), from: nil) ?? 0) + delay
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
         fade.fillMode = .backwards
         view.layer?.add(fade, forKey: "appear")
     }
@@ -462,12 +498,17 @@ private final class WaveformView: NSView {
     var bars: [CGFloat] = [] { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
         guard !bars.isEmpty else { return }
-        NSColor.labelColor.setFill()
         let step = bounds.width / CGFloat(bars.count)
-        let width = max(1, step - 2.5)
+        let width = max(1, min(3.5, step - 2))
+        let accent = NSColor.controlAccentColor
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         for (index, value) in bars.enumerated() {
-            let height = max(3, bounds.height * value)
-            NSBezierPath(roundedRect: NSRect(x: CGFloat(index) * step, y: (bounds.height - height) / 2, width: width, height: height), xRadius: width / 2, yRadius: width / 2).fill()
+            let x = (CGFloat(index) + 0.5) * step
+            let height = max(width, bounds.height * value)
+            let opacity = 0.68 + 0.32 * value
+            (highContrast ? NSColor.labelColor : accent.withAlphaComponent(opacity)).setFill()
+            let bar = NSRect(x: x - width / 2, y: bounds.midY - height / 2, width: width, height: height)
+            NSBezierPath(roundedRect: bar, xRadius: width / 2, yRadius: width / 2).fill()
         }
     }
 }
@@ -506,7 +547,9 @@ final class ProgressGlyphView: NSView {
 
     private func applyColors() {
         var stroke = NSColor.labelColor.cgColor
-        effectiveAppearance.performAsCurrentDrawingAppearance { stroke = NSColor.labelColor.cgColor }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            stroke = (check.strokeEnd == 1 ? NSColor.systemGreen : NSColor.labelColor).cgColor
+        }
         ring.strokeColor = stroke
         check.strokeColor = stroke
     }
@@ -549,6 +592,7 @@ final class ProgressGlyphView: NSView {
         grow.duration = 0.16
         grow.timingFunction = CAMediaTimingFunction(name: .easeOut)
         ring.strokeEnd = 0.72
+        applyColors()
         if animated { ring.add(grow, forKey: "grow") }
 
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
@@ -589,6 +633,7 @@ final class ProgressGlyphView: NSView {
         draw.timingFunction = CAMediaTimingFunction(name: .easeOut)
         draw.fillMode = .backwards
         check.strokeEnd = 1
+        applyColors()
         if animated { check.add(draw, forKey: "draw") }
     }
 

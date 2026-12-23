@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 
 final class Engine {
+    // Published on the main thread only for unexpected exits of the selected server.
+    var onUnexpectedExit: (() -> Void)?
     private var process: Process?
     private let queue = DispatchQueue(label: "app.lowkey.engine")
     private let stateLock = NSLock()
@@ -86,7 +88,7 @@ final class Engine {
     private func launch(config: Config, timeout: TimeInterval, ticket: Int) -> Bool {
         guard isCurrent(ticket) else { return false }
         do {
-            try spawn(config: config)
+            try spawn(config: config, ticket: ticket)
             let ok = waitUntilReady(config: config, timeout: timeout, ticket: ticket)
             let detail = probeError.map { " \($0)" } ?? " Check its model and server path."
             updateState(ready: ok, error: ok ? nil : "Whisper did not become ready.\(detail)", ticket: ticket)
@@ -113,7 +115,7 @@ final class Engine {
         stateLock.withLock { ready = false }
     }
 
-    private func spawn(config: Config) throws {
+    private func spawn(config: Config, ticket: Int) throws {
         if config.language != "en", (config.modelPath as NSString).lastPathComponent.contains(".en") {
             throw EngineError.englishOnlyModel
         }
@@ -123,6 +125,9 @@ final class Engine {
         guard FileManager.default.fileExists(atPath: config.modelPath) else {
             throw EngineError.missingModel(config.modelPath)
         }
+        // A previous server might still be answering on this port. Never
+        // mistake its HTTP response for readiness of the new model.
+        try Self.checkPort(config.bindPort)
 
         let logURL = Config.logsDirectory.appendingPathComponent("engine.log")
         AppLog.rotateIfNeeded(logURL)
@@ -150,14 +155,39 @@ final class Engine {
         process.standardError = log
         process.terminationHandler = { [weak self] ended in
             self?.queue.async {
-                guard let self, self.process === ended else { return }
-                self.stateLock.withLock { self.ready = false }
+                guard let self, self.process === ended, self.isCurrent(ticket) else { return }
+                self.process = nil
+                self.updateState(ready: false, error: "Whisper stopped unexpectedly. Try loading it again.", ticket: ticket)
+                AppLog.line("Whisper exited status=\(ended.terminationStatus)")
+                DispatchQueue.main.async {
+                    guard self.isCurrent(ticket), !self.isReady else { return }
+                    self.onUnexpectedExit?()
+                }
             }
         }
         try process.run()
         try? log.close()
         self.process = process
         AppLog.line("engine spawned pid=\(process.processIdentifier) threads=\(config.effectiveThreads) max_context=0")
+    }
+
+    private static func checkPort(_ port: Int) throws {
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw EngineError.portUnavailable(port) }
+        defer { close(descriptor) }
+        var reuse: Int32 = 1
+        setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout.size(ofValue: reuse)))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(port).bigEndian
+        address.sin_addr.s_addr = inet_addr(Config.loopbackHost)
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard result == 0 else { throw EngineError.portUnavailable(port) }
     }
 
     private func waitUntilReady(config: Config, timeout: TimeInterval, ticket: Int) -> Bool {
@@ -180,7 +210,7 @@ final class Engine {
         request.timeoutInterval = 0.6
         let sem = DispatchSemaphore(value: 0)
         let result = ProbeResult()
-        let task = URLSession.shared.dataTask(with: request) { _, response, error in
+        let task = Transcriber.localSession.dataTask(with: request) { _, response, error in
             if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
                 result.setReady()
             } else {
@@ -214,12 +244,15 @@ final class Engine {
 }
 
 enum EngineError: LocalizedError {
+    case portUnavailable(Int)
     case englishOnlyModel
     case missingBinary(String)
     case missingModel(String)
 
     var errorDescription: String? {
         switch self {
+        case .portUnavailable(let port):
+            return "Whisper needs local port \(port). Close the other server and try again."
         case .englishOnlyModel:
             return "Choose a multilingual Whisper model in Dictation settings for this language."
         case .missingBinary(let path):

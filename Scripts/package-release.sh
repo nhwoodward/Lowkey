@@ -9,58 +9,23 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${LOWKEY_VERSION:-1.0.0}"
-ARCH="$(uname -m)"
-case "$ARCH" in
-    arm64|x86_64) ;;
-    *)
-        echo "Unsupported macOS architecture: $ARCH" >&2
-        exit 1
-        ;;
-esac
-
-OUTPUT="${LOWKEY_OUTPUT_DIR:-$ROOT/dist/release}"
-APP="$ROOT/dist/Lowkey.app"
-ZIP="$OUTPUT/Lowkey-${ARCH}.zip"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)"
+REQUESTED="${LOWKEY_VERSION:-$VERSION}"
+if [[ "${REQUESTED#v}" != "$VERSION" ]]; then
+    echo "Version $REQUESTED does not match Info.plist ($VERSION)." >&2
+    exit 1
+fi
+ARCH="${LOWKEY_ARCH:-$(uname -m)}"
+OUTPUT="${LOWKEY_OUTPUT_DIR:-$ROOT/dist/release/$VERSION}"
+APP="$ROOT/dist/archive-$ARCH/Lowkey.app"
+ZIP="$OUTPUT/Lowkey-$ARCH.zip"
 IDENTITY="${LOWKEY_SIGNING_IDENTITY:-}"
-
-rm -rf "$APP" "$OUTPUT"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$OUTPUT"
-
-swift build -c release --product Lowkey
-cp "$ROOT/.build/release/Lowkey" "$APP/Contents/MacOS/Lowkey"
-cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
-if [[ -f "$ROOT/Resources/AppIcon.icns" ]]; then
-    cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-fi
-chmod +x "$APP/Contents/MacOS/Lowkey"
-"$ROOT/Scripts/stamp-sdk.sh" "$APP/Contents/MacOS/Lowkey"
-
-# Keep the source plist stable while allowing tags such as v1.1.0 to identify
-# the app correctly in Finder and in System Settings.
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION#v}" "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER:-1}" "$APP/Contents/Info.plist"
-
-if [[ -n "$IDENTITY" ]]; then
-    echo "Signing with: $IDENTITY"
-    codesign --force --deep --options runtime --timestamp \
-        --sign "$IDENTITY" \
-        --identifier app.lowkey.local \
-        --entitlements "$ROOT/Lowkey.entitlements" \
-        "$APP"
-else
-    echo "Signing with an ad-hoc identity"
-    codesign --force --deep --options runtime \
-        --sign - \
-        --identifier app.lowkey.local \
-        --entitlements "$ROOT/Lowkey.entitlements" \
-        "$APP"
-fi
-
-codesign --verify --deep --strict "$APP"
+"$ROOT/Scripts/bundle.sh" --archive
+mkdir -p "$OUTPUT"
 
 # ditto --keepParent preserves the .app bundle as the single item in the zip.
 # Disable AppleDouble metadata files so the archive contains only Lowkey.app.
+rm -f "$ZIP" "$ZIP.sha256"
 COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$APP" "$ZIP"
 
 # A notarized app must be stapled before the final archive is generated.

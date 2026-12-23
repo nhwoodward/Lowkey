@@ -6,7 +6,7 @@ set -euo pipefail
 # A free Personal Team cannot do this.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP="${1:-$ROOT/dist/Lowkey.app}"
+APP="${1:-$ROOT/dist/archive-$(uname -m)/Lowkey.app}"
 PROFILE="${NOTARY_PROFILE:-lowkey-notary}"
 
 if ! security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application"; then
@@ -27,7 +27,8 @@ without a right-click override. It needs:
          --apple-id YOUR_APPLE_ID \
          --team-id YOUR_TEAM_ID \
          --password THAT_APP_SPECIFIC_PASSWORD
-  5. ./Scripts/bundle.sh && ./Scripts/notarize.sh
+  5. LOWKEY_SIGNING_IDENTITY="Developer ID Application: YOUR NAME (TEAM_ID)" ./Scripts/bundle.sh --archive
+  6. ./Scripts/notarize.sh
 
 Your free Personal Team cannot notarize. That is an Apple limit, not a
 Lowkey limit.
@@ -37,20 +38,20 @@ fi
 
 if [ ! -d "$APP" ]; then
     echo "Missing app bundle: $APP"
-    echo "Run ./Scripts/bundle.sh first."
+    echo "Set LOWKEY_SIGNING_IDENTITY to your Developer ID Application identity and run ./Scripts/bundle.sh --archive first."
     exit 1
 fi
 
-ZIP="${TMPDIR:-/tmp}/Lowkey-notarize.zip"
-rm -f "$ZIP"
+codesign --verify --strict --deep -R='identifier "app.lowkey.local" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$APP"
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/Lowkey-notarize.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+ZIP="$STAGE/Lowkey.zip"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
 echo "Submitting $APP to Apple notary..."
 xcrun notarytool submit "$ZIP" --keychain-profile "$PROFILE" --wait
 xcrun stapler staple "$APP"
 
-INSTALL="$HOME/Applications/Lowkey.app"
-rm -rf "$INSTALL"
-cp -R "$APP" "$INSTALL"
-echo "Stapled and installed $INSTALL"
-spctl --assess --type execute -v "$INSTALL" || true
+xcrun stapler validate "$APP"
+spctl --assess --type execute -v "$APP"
+echo "Stapled and verified $APP"

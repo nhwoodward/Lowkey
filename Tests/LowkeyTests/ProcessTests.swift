@@ -13,4 +13,9 @@ final class ProcessTests: XCTestCase {
         XCTAssertEqual(result.status, -1)
         XCTAssertLessThan(Date().timeIntervalSince(start), 2)
     }
+    func testEarlyExitBeforeAllInputIsWrittenIsNotSuccess() {
+        let result = TimedProcess.run(executable: "/usr/bin/true", arguments: [],
+                                      stdin: Data(count: 1024 * 1024), timeout: 2)
+        XCTAssertNotEqual(result.status, 0)
+    }
 }

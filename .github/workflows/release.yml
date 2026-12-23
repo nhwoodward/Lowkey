@@ -5,20 +5,9 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Release version (for example 1.0.0)"
-        required: true
-        default: "2.1.0"
-        type: string
 
 permissions:
   contents: read
-
-env:
-  # Tags are the source of truth for normal releases. A manually dispatched
-  # build uses the version input instead.
-  RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
   build:
@@ -78,7 +67,8 @@ jobs:
 
       - name: Build and package app
         env:
-          LOWKEY_VERSION: ${{ env.RELEASE_VERSION }}
+          LOWKEY_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          LOWKEY_ARCH: ${{ matrix.arch }}
           LOWKEY_OUTPUT_DIR: ${{ runner.temp }}/lowkey-release
           LOWKEY_NOTARY_APPLE_ID: ${{ secrets.LOWKEY_NOTARY_APPLE_ID }}
           LOWKEY_NOTARY_TEAM_ID: ${{ secrets.LOWKEY_NOTARY_TEAM_ID }}
@@ -94,6 +84,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -105,23 +96,14 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Create or update release
+      - name: Verify archives and publish a new release
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_VERSION: ${{ inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            TAG="v${INPUT_VERSION#v}"
-          else
-            TAG="$REF_NAME"
-          fi
-
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" release-assets/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Lowkey ${TAG#v}" \
-              --generate-notes
-          fi
+          (cd release-assets && sha256sum --check ./*.zip.sha256)
+          gh release create "$TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Lowkey ${TAG#v}" \
+            --generate-notes

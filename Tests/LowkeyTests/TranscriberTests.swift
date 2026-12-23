@@ -6,10 +6,7 @@ final class TranscriberTests: XCTestCase {
         #if arch(arm64)
         var config = Config.makeDefault()
         config.engine = .parakeet
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-        try Data(count: 16044).write(to: file)
-        defer { try? FileManager.default.removeItem(at: file) }
-        XCTAssertThrowsError(try Transcriber.transcribe(.file(file), config: config)) { error in
+        XCTAssertThrowsError(try Transcriber.transcribe(pcm: Data(count: 16000), config: config)) { error in
             guard case ParakeetError.notReady = error else {
                 return XCTFail("Expected the selected engine's error, got \(error)")
             }
@@ -21,10 +18,7 @@ final class TranscriberTests: XCTestCase {
         #if arch(arm64)
         var config = Config.makeDefault()
         config.engine = .parakeet
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
-        try Data(count: 8044).write(to: file)
-        defer { try? FileManager.default.removeItem(at: file) }
-        XCTAssertEqual(try Transcriber.transcribe(.file(file), config: config), .silence)
+        XCTAssertEqual(try Transcriber.transcribe(pcm: Data(count: 8000), config: config), .silence)
         #endif
     }
 

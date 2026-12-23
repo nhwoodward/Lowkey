@@ -33,17 +33,11 @@ final class RecorderTests: XCTestCase {
         XCTAssertEqual(ParakeetEngine.floats(fromPCM16: Data([0x00, 0x40, 0xFF])), [0.5])
     }
 
-    func testLiveSamplesFollowTheSameLengthRulesAsFiles() throws {
-        #if arch(arm64)
+    func testLiveSamplesRespectMaximumLength() throws {
         var config = Config.makeDefault()
-        config.engine = .parakeet
-        // Under 300 ms is a tap, not an engine failure.
-        XCTAssertEqual(try Transcriber.transcribe(.pcm(Data(count: 8000)), config: config), .silence)
-        XCTAssertThrowsError(try Transcriber.transcribe(.pcm(Data(count: 16_000)), config: config)) { error in
-            guard case ParakeetError.notReady = error else {
-                return XCTFail("Expected the selected engine's error, got \(error)")
-            }
+        config.engine = .whisper
+        XCTAssertThrowsError(try Transcriber.transcribe(pcm: Data(count: 6_000_000), config: config)) { error in
+            guard case TranscriberError.tooLarge = error else { return XCTFail("Unexpected error: \(error)") }
         }
-        #endif
     }
 }
